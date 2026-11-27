@@ -51,7 +51,7 @@ Produces the z-value in the angle analysis (square marker in Figure 2A). Expecte
 ```
 === DEMO RESULTS ===
  subject: 2
- z-value(primary visual): 6.57501755742384
+ z-value(primary visual): 6.568777120617193
 ====================
 ```
 

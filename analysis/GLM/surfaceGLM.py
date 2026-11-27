@@ -43,17 +43,23 @@ from nilearn.glm.first_level import run_glm, make_first_level_design_matrix
 # Helper functions
 # =========================
 def interpolate_censored_data(func_data, valid_indices, censored_indices):
-    """Interpolate surface functional data at censored timepoints (per vertex)."""
-    interpolated_data = func_data.copy()
-    for vtx in range(func_data.shape[1]):
-        ts = func_data[:, vtx]
+    """Linearly interpolate censored timepoints. func_data: (n_vertices, n_timepoints).
+
+    Censored volumes at the start or end of a run take the nearest valid value.
+    """
+    if func_data.shape[1] != n_volumes:
+        raise ValueError(f"expected (n_vertices, {n_volumes}), got {func_data.shape}")
+    interpolated_data = func_data.astype(np.float64)  # astype returns a copy
+    if len(censored_indices) > 0:
+        valid_data = interpolated_data[:, valid_indices]
         f = interpolate.interp1d(
             valid_indices,
-            ts[valid_indices],
+            valid_data,
+            axis=1,
             bounds_error=False,
-            fill_value="extrapolate",
+            fill_value=(valid_data[:, 0], valid_data[:, -1]),  # hold edge values
         )
-        interpolated_data[censored_indices, vtx] = f(censored_indices)
+        interpolated_data[:, censored_indices] = f(censored_indices)
     return interpolated_data
 
 
