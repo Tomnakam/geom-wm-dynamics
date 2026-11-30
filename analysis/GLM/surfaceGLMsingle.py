@@ -23,6 +23,11 @@ newTR = 1.0
 n_volumes = 319
 stimdur = 1
 
+# run_start is stamped at the 5th scanner trigger (experiment/run_experiment.m), i.e. 4 TR
+# after the start of the first saved volume. Event onsets are relative to run_start, so
+# 4 TR are added to every onset right after the event files are read.
+ONSET_SHIFT = 4 * TR          # 5.6 s
+
 # =========================
 # Imports
 # =========================
@@ -178,6 +183,9 @@ event_files = [
     for i in range(1, nRuns + 1)
 ]
 events = [pd.read_csv(f) for f in event_files]
+for ev in events:
+    ev["onset"] = ev["onset"] + ONSET_SHIFT
+print(f"ONSET_SHIFT = {ONSET_SHIFT} s")
 
 # =========================
 # Build binary design matrices
@@ -218,9 +226,6 @@ file_namesL = [
     for i in range(1, nRuns + 1)
 ]
 
-func_right_list = [surface.load_surf_data(f).astype(np.float32) for f in file_namesR]
-func_left_list  = [surface.load_surf_data(f).astype(np.float32) for f in file_namesL]
-
 # Concatenate hemispheres (kept as in your code)
 func_combined_list = [
     np.vstack([
@@ -260,7 +265,7 @@ else:
     outputdir = str(cwd / "GLMsingleOutput" / f"test_sub{subID}_ses{sesID}")
     figuredir = str(cwd / "GLMsingleOutput" / f"test_sub{subID}_ses{sesID}_figure")
 
-opt["maxpolydeg"] = [[4]] * nRuns #print([alt_round(((design_matrices[r].shape[0] * TR) / 60) / 2) + 1 for r in range(nRuns)])
+opt["maxpolydeg"] = [4] * nRuns   # one integer per run: polynomial degrees 0 to 4
 opt["n_jobs"] = 4
 
 # Make sure output dirs exist
@@ -274,12 +279,15 @@ ensure_dir(Path(figuredir))
 glmsingle_obj = GLM_single(opt)
 pprint(glmsingle_obj.params)
 
+# Sampling interval of the data and design actually given to GLMsingle
+tr_for_glmsingle = newTR if upsampling == 1 else TR
+
 start_time = time.time()
 results_glmsingle = glmsingle_obj.fit(
     design_matrices,
     func_combined_list,
     stimdur,
-    TR,
+    tr_for_glmsingle,
     outputdir=outputdir,
     figuredir=figuredir
 )
