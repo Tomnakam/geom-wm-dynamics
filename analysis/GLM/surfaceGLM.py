@@ -1,8 +1,9 @@
 """
-Run-wise surface GLM with optional motion censoring (interpolation).
+Run-wise surface GLM with optional motion censoring (spike regressors).
+- Shifts event onsets by 4 TR (run_start is the 5th scanner trigger; see ONSET_SHIFT)
 - Builds design matrices (SPM HRF + polynomial drift + motion regressors)
 - Loads fsaverage/fsnative surface time series (L/R), concatenates hemispheres
-- Optionally interpolates censored volumes based on FD threshold
+- Optionally adds one spike regressor per censored volume (FD threshold)
 - Fits nilearn.run_glm per run
 - Saves voxelwise R^2 and beta estimates
 
@@ -12,7 +13,7 @@ Run-wise surface GLM with optional motion censoring (interpolation).
 # User settings
 # =========================
 subID = input("subID: ")
-motion_censoring = 1  # set 0 to skip interpolation-based censoring
+motion_censoring = 1  # set 0 to skip censoring (spike regressors)
 brain_space = "fsaverage"  # or "fsnative"
 
 TR = 1.4
@@ -20,6 +21,11 @@ n_volumes = 319
 nRuns = 8
 nSes = 4
 motion_threshold = 0.5  # FD threshold
+
+# run_start is stamped at the 5th scanner trigger (experiment/run_experiment.m), i.e. 4 TR
+# after the start of the first saved volume. Event onsets are relative to run_start, so
+# 4 TR are added to every onset right after the event files are read.
+ONSET_SHIFT = 4 * TR  # 5.6 s
 
 # =========================
 # Imports
@@ -31,7 +37,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from scipy import interpolate
 
 from sklearn.metrics import r2_score
 from nilearn.plotting import plot_design_matrix
@@ -42,25 +47,16 @@ from nilearn.glm.first_level import run_glm, make_first_level_design_matrix
 # =========================
 # Helper functions
 # =========================
-def interpolate_censored_data(func_data, valid_indices, censored_indices):
-    """Linearly interpolate censored timepoints. func_data: (n_vertices, n_timepoints).
+def spike_regressors(censored_indices):
+    """One-hot regressors, one column per censored volume. Shape (n_volumes, n_censored).
 
-    Censored volumes at the start or end of a run take the nearest valid value.
+    A spike regressor absorbs its volume completely, so that volume no longer contributes
+    to any other beta. Rows are not deleted because the AR(1) noise model of run_glm
+    needs evenly spaced samples.
     """
-    if func_data.shape[1] != n_volumes:
-        raise ValueError(f"expected (n_vertices, {n_volumes}), got {func_data.shape}")
-    interpolated_data = func_data.astype(np.float64)  # astype returns a copy
-    if len(censored_indices) > 0:
-        valid_data = interpolated_data[:, valid_indices]
-        f = interpolate.interp1d(
-            valid_indices,
-            valid_data,
-            axis=1,
-            bounds_error=False,
-            fill_value=(valid_data[:, 0], valid_data[:, -1]),  # hold edge values
-        )
-        interpolated_data[:, censored_indices] = f(censored_indices)
-    return interpolated_data
+    spikes = np.zeros((n_volumes, len(censored_indices)))
+    spikes[censored_indices, np.arange(len(censored_indices))] = 1.0
+    return spikes
 
 
 def ensure_dir(path: Path):
@@ -103,6 +99,8 @@ n_total_runs = len(all_runs)
 # =========================
 event_files = [cwd / "event" / f"event_sub{subID}_run{i}.csv" for i in range(1, nSes * nRuns + 1)]
 events = [pd.read_csv(f) for f in event_files]
+for ev in events:
+    ev["onset"] = ev["onset"] + ONSET_SHIFT
 
 # =========================
 # Build design matrices
@@ -240,12 +238,6 @@ for i, (ses, run) in enumerate(all_runs):
     func_left = surface.load_surf_data(file_namesL[i])
 
     censored_indices = np.where(censor_mask)[0]
-    valid_indices = np.where(~censor_mask)[0]
-
-    # Motion censoring (interpolation) toggle
-    if motion_censoring == 1:
-        func_right = interpolate_censored_data(func_right, valid_indices, censored_indices)
-        func_left = interpolate_censored_data(func_left, valid_indices, censored_indices)
 
     # Force float64 + concatenate hemispheres
     func_right = func_right.astype(np.float64)
@@ -265,13 +257,17 @@ for i, (ses, run) in enumerate(all_runs):
     # Fit GLM
     print(f"fitting run #{i + 1} (ses {ses}, run {run})...")
     X = design_matrices[i].values
+    # Motion censoring (spike regressors) toggle. The spike columns go last, so the first
+    # n_regressors rows of theta keep the layout of the design matrix.
+    if motion_censoring == 1:
+        X = np.hstack([X, spike_regressors(censored_indices)])
     Y = func_concat.T
     labels[i], estimates[i] = run_glm(Y, X, n_jobs=6)
 
-    # Fill arrays per label
+    # Fill arrays per label (the spike betas are not saved)
     for lab, res in estimates[i].items():
         mask = (labels[i] == lab)  # Voxels belonging to this label
-        beta_all[:, mask, i] = res.theta
+        beta_all[:, mask, i] = res.theta[:n_regressors]
         residuals_all[:, mask, i] = res.residuals
 
     # Compute voxelwise R^2

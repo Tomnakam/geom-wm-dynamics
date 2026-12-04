@@ -1,1 +1,6 @@
 .DS_Store
+analysis/main/benson14/*.mgz
+analysis/main/single_beta/beta_trialwise_by_type_*.npz
+analysis/main/single_beta/*.npy
+analysis/GLM/lsa_beta/
+analysis/main/final_output/distmats/*.txt
