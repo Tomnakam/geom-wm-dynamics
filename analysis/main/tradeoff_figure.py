@@ -38,6 +38,7 @@ from brainsmash.workbench.geo import cortex
 
 
 EPS = 1e-6
+SFX = ""   # output-name suffix; set in main() ("_runwise" for run-wise decoding input)
 
 
 # =============================================================================
@@ -118,12 +119,29 @@ def tradeoff_probit(acc_feat, acc_ccgp, acc_xor, eps=EPS):
     return (z_xor / denom) - (z_ccgp / denom)
 
 
-def compute_tradeoff(acc_feat, acc_ccgp, acc_xor, index: int):
+def tradeoff_diff2(acc_ccgp, acc_xor, null_ccgp2, null_xor2):
+    """(XOR - XOR2 null) - (CCGP - CCGP2 null); needs the run-wise decoding output."""
+    return ((np.asarray(acc_xor, float) - np.asarray(null_xor2, float))
+            - (np.asarray(acc_ccgp, float) - np.asarray(null_ccgp2, float)))
+
+
+def null2_from_df(df):
+    """Per-ROI XOR2 / CCGP2 null means (average of the two one-phase-shuffle nulls)."""
+    null_xor2 = (pd.to_numeric(df["XOR2_nullmeanPshuffle"], errors="coerce")
+                 + pd.to_numeric(df["XOR2_nullmeanWMshuffle"], errors="coerce")).to_numpy(dtype=float) / 2
+    null_ccgp2 = (pd.to_numeric(df["CCGP2_nullmeanPtoWM"], errors="coerce")
+                  + pd.to_numeric(df["CCGP2_nullmeanWMtoP"], errors="coerce")).to_numpy(dtype=float) / 2
+    return null_xor2, null_ccgp2
+
+
+def compute_tradeoff(acc_feat, acc_ccgp, acc_xor, index: int, null_xor2=None, null_ccgp2=None):
     if index == 1:
         return tradeoff_simple(acc_xor, acc_ccgp), "simple"
     if index == 2:
         return tradeoff_probit(acc_feat, acc_ccgp, acc_xor), "probit"
-    raise ValueError("index must be 1 (simple) or 2 (probit)")
+    if index == 3:
+        return tradeoff_diff2(acc_ccgp, acc_xor, null_ccgp2, null_xor2), "diff2"
+    raise ValueError("index must be 1 (simple), 2 (probit) or 3 (diff2)")
 
 
 # =============================================================================
@@ -162,11 +180,13 @@ def group_qvals_over_rois(dfs, value_col, use_zval, chance=0.5, alpha=0.05):
     return pvals, qvals, tstats, rej
 
 
-def build_roi_mask(q_feat, q_ccgp, q_xor, q_alpha):
-    q_feat = np.asarray(q_feat, float)
-    q_ccgp = np.asarray(q_ccgp, float)
-    q_xor = np.asarray(q_xor, float)
-    return ((q_ccgp < q_alpha) | (q_xor < q_alpha)) & (q_feat < q_alpha)
+def build_roi_mask(q_feat_P, q_feat_WM, q_alpha):
+    """Keep ROIs whose face-vs-scene decoding is significant in both the perception-only and the
+    maintenance-only analysis (group q < q_alpha in both). The mask does not use CCGP or XOR, so the
+    selection does not depend on the tradeoff index."""
+    q_feat_P = np.asarray(q_feat_P, float)
+    q_feat_WM = np.asarray(q_feat_WM, float)
+    return (q_feat_P < q_alpha) & (q_feat_WM < q_alpha)
 
 
 def compute_tradeoff_long_table_bigroi(
@@ -184,8 +204,12 @@ def compute_tradeoff_long_table_bigroi(
         feat = pd.to_numeric(df[feature_acc_col], errors="coerce").to_numpy(dtype=float)[mask]
         ccgp = pd.to_numeric(df[ccgp_acc_col], errors="coerce").to_numpy(dtype=float)[mask]
         xor = pd.to_numeric(df[xor_acc_col], errors="coerce").to_numpy(dtype=float)[mask]
+        null_xor2 = null_ccgp2 = None
+        if index == 3:
+            null_xor2, null_ccgp2 = (v[mask] for v in null2_from_df(df))
 
-        tr, t_index_name = compute_tradeoff(feat, ccgp, xor, index=index)
+        tr, t_index_name = compute_tradeoff(feat, ccgp, xor, index=index,
+                                            null_xor2=null_xor2, null_ccgp2=null_ccgp2)
         dropped += int(np.sum(~np.isfinite(tr)))
 
         rows.append(pd.DataFrame({
@@ -307,22 +331,17 @@ def run_bigroi_tradeoff(
     CCGP_ACC_COL = "CCGP_Feature_Decoding_Accuracy"
     XOR_ACC_COL = "XOR_Decoding_Accuracy"
 
-    FEATURE_Z_COL = "Feature_Decoding_zval"
-    CCGP_Z_COL = "CCGP_Feature_Decoding_zval"
-    XOR_Z_COL = "XOR_Decoding_zval"
-
+    # ROI mask: face vs scene in perception only (P) and in maintenance only (WM)
     if use_zval_for_group:
-        _, q_feat, _, _ = group_qvals_over_rois(dfs, FEATURE_Z_COL, use_zval=True, alpha=0.05)
-        _, q_ccgp, _, _ = group_qvals_over_rois(dfs, CCGP_Z_COL, use_zval=True, alpha=0.05)
-        _, q_xor, _, _ = group_qvals_over_rois(dfs, XOR_Z_COL, use_zval=True, alpha=0.05)
+        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(P)", use_zval=True, alpha=0.05)
+        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(WM)", use_zval=True, alpha=0.05)
     else:
-        _, q_feat, _, _ = group_qvals_over_rois(dfs, FEATURE_ACC_COL, use_zval=False, chance=chance, alpha=0.05)
-        _, q_ccgp, _, _ = group_qvals_over_rois(dfs, CCGP_ACC_COL, use_zval=False, chance=chance, alpha=0.05)
-        _, q_xor, _, _ = group_qvals_over_rois(dfs, XOR_ACC_COL, use_zval=False, chance=chance, alpha=0.05)
+        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(P)", use_zval=False, chance=chance, alpha=0.05)
+        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(WM)", use_zval=False, chance=chance, alpha=0.05)
 
-    mask = build_roi_mask(q_feat, q_ccgp, q_xor, q_alpha=q_alpha_mask)
+    mask = build_roi_mask(q_feat_P, q_feat_WM, q_alpha=q_alpha_mask)
 
-    excluded = np.asarray(roi_names)[~mask]
+    excluded =np.asarray(roi_names)[~mask]
     print(f"\n[BigROI] Excluded ROIs ({excluded.size}):")
     for r in excluded:
         print(f"  {r}")
@@ -354,10 +373,10 @@ def run_bigroi_tradeoff(
         sort_by="mean"
     )
 
-    stats_out = Path(out_dir) / f"tradeoff_{t_index_name}_bigroi_stats.csv"
+    stats_out = Path(out_dir) / f"tradeoff_{t_index_name}_bigroi_stats{SFX}.csv"
     stats.to_csv(stats_out, index=False)
 
-    fig_out = Path(out_dir) / f"figure_tradeoff_bigroi_{t_index_name}.png"
+    fig_out = Path(out_dir) / f"figure_tradeoff_bigroi_{t_index_name}{SFX}.png"
     plot_tradeoff_scatter(
         stats=stats,
         dat_agg=dat_agg,
@@ -394,24 +413,19 @@ def build_bigroi_scatter_from_csv(
     CCGP_ACC_COL    = "CCGP_Feature_Decoding_Accuracy"
     XOR_ACC_COL     = "XOR_Decoding_Accuracy"
 
-    FEATURE_Z_COL = "Feature_Decoding_zval"
-    CCGP_Z_COL    = "CCGP_Feature_Decoding_zval"
-    XOR_Z_COL     = "XOR_Decoding_zval"
-
     feature_overall = np.vstack([pd.to_numeric(df[FEATURE_ACC_COL], errors="coerce").to_numpy(float) for df in dfs])
     ccgp_feature    = np.vstack([pd.to_numeric(df[CCGP_ACC_COL],    errors="coerce").to_numpy(float) for df in dfs])
     xor_overall     = np.vstack([pd.to_numeric(df[XOR_ACC_COL],     errors="coerce").to_numpy(float) for df in dfs])
 
+    # ROI mask: face vs scene in perception only (P) and in maintenance only (WM), as in run_bigroi_tradeoff
     if use_zval_for_group:
-        _, q_feat, _, _ = group_qvals_over_rois(dfs, FEATURE_Z_COL, use_zval=True, alpha=0.05)
-        _, q_ccgp, _, _ = group_qvals_over_rois(dfs, CCGP_Z_COL, use_zval=True, alpha=0.05)
-        _, q_xor, _, _  = group_qvals_over_rois(dfs, XOR_Z_COL, use_zval=True, alpha=0.05)
+        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(P)", use_zval=True, alpha=0.05)
+        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(WM)", use_zval=True, alpha=0.05)
     else:
-        _, q_feat, _, _ = group_qvals_over_rois(dfs, FEATURE_ACC_COL, use_zval=False, chance=chance, alpha=0.05)
-        _, q_ccgp, _, _ = group_qvals_over_rois(dfs, CCGP_ACC_COL, use_zval=False, chance=chance, alpha=0.05)
-        _, q_xor, _, _  = group_qvals_over_rois(dfs, XOR_ACC_COL, use_zval=False, chance=chance, alpha=0.05)
+        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(P)", use_zval=False, chance=chance, alpha=0.05)
+        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(WM)", use_zval=False, chance=chance, alpha=0.05)
 
-    mask = build_roi_mask(q_feat, q_ccgp, q_xor, q_alpha=q_alpha_mask)
+    mask = build_roi_mask(q_feat_P, q_feat_WM, q_alpha=q_alpha_mask)
     mask = np.asarray(mask, dtype=bool)
 
     mean_ccgp = np.nanmean(ccgp_feature[:, mask], axis=0)
@@ -494,7 +508,7 @@ def build_bigroi_scatter_from_csv(
 # =============================================================================
 # Fine-grained (annot-based) tradeoff + q/FDR keep mask
 # =============================================================================
-def one_tailed_p_by_label(df_vals, mu0=0.5):
+def one_tailed_p_by_label(df_vals, mu0=0.0):
     p_by_label = {}
     for lid, g in df_vals.groupby("LabelID"):
         x = g["val"].to_numpy(dtype=float)
@@ -508,13 +522,17 @@ def fdr_qvals_from_pdict(p_dict, all_labels, alpha=0.05):
     return qvec
 
 
-def build_finegrained_tradeoff_and_mask(ids, csv_files, index, q_alpha=0.01, mu0=0.5):
+def build_finegrained_tradeoff_and_mask(ids, csv_files, index, q_alpha=0.01, mu0=0.0):
     rows_tradeoff = []
-    rows_ccgp, rows_xor, rows_feat = [], [], []
+    rows_P, rows_WM = [], []
 
     CCGP_COL = "CCGP_Feature_Decoding_Accuracy"
     XOR_COL = "XOR_Decoding_Accuracy"
     FEATURE_COL = "Feature_Decoding_Accuracy"
+    # Keep mask: face vs scene in perception only (P) and in maintenance only (WM), as for the big ROIs:
+    # one-tailed t-test of the permutation z-values against 0, FDR over parcels, q < q_alpha in both
+    FEATURE_P_Z_COL = "Feature_Decoding_zval(P)"
+    FEATURE_WM_Z_COL = "Feature_Decoding_zval(WM)"
 
     dropped = 0
 
@@ -525,19 +543,23 @@ def build_finegrained_tradeoff_and_mask(ids, csv_files, index, q_alpha=0.01, mu0
         ccgp = pd.to_numeric(df[CCGP_COL], errors="coerce").to_numpy(dtype=float)
         xor = pd.to_numeric(df[XOR_COL], errors="coerce").to_numpy(dtype=float)
         feat = pd.to_numeric(df[FEATURE_COL], errors="coerce").to_numpy(dtype=float)
+        null_xor2 = null_ccgp2 = None
+        if index == 3:
+            null_xor2, null_ccgp2 = null2_from_df(df)
 
-        tr, t_index_name = compute_tradeoff(feat, ccgp, xor, index=index)
+        tr, t_index_name = compute_tradeoff(feat, ccgp, xor, index=index,
+                                            null_xor2=null_xor2, null_ccgp2=null_ccgp2)
         dropped += int(np.sum(~np.isfinite(tr)))
 
         rows_tradeoff.append(pd.DataFrame({"SubjectID": sid, "LabelID": label_ids, "tradeoff": tr}))
-        rows_ccgp.append(pd.DataFrame({"SubjectID": sid, "LabelID": label_ids, "val": ccgp}))
-        rows_xor.append(pd.DataFrame({"SubjectID": sid, "LabelID": label_ids, "val": xor}))
-        rows_feat.append(pd.DataFrame({"SubjectID": sid, "LabelID": label_ids, "val": feat}))
+        z = {c: pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=float)
+             for c in (FEATURE_P_Z_COL, FEATURE_WM_Z_COL)}
+        rows_P.append(pd.DataFrame({"SubjectID": sid, "LabelID": label_ids, "val": z[FEATURE_P_Z_COL]}))
+        rows_WM.append(pd.DataFrame({"SubjectID": sid, "LabelID": label_ids, "val": z[FEATURE_WM_Z_COL]}))
 
     dat_tradeoff = pd.concat(rows_tradeoff, ignore_index=True)
-    dat_ccgp = pd.concat(rows_ccgp, ignore_index=True).dropna(subset=["val"])
-    dat_xor = pd.concat(rows_xor, ignore_index=True).dropna(subset=["val"])
-    dat_feat = pd.concat(rows_feat, ignore_index=True).dropna(subset=["val"])
+    dat_P = pd.concat(rows_P, ignore_index=True).dropna(subset=["val"])
+    dat_WM = pd.concat(rows_WM, ignore_index=True).dropna(subset=["val"])
 
     dat_tradeoff = dat_tradeoff[np.isfinite(dat_tradeoff["tradeoff"].to_numpy(dtype=float))].copy()
     dat_tradeoff["LabelID"] = dat_tradeoff["LabelID"].astype(int)
@@ -547,17 +569,15 @@ def build_finegrained_tradeoff_and_mask(ids, csv_files, index, q_alpha=0.01, mu0
 
     tradeoff_by_label = dat_tradeoff.groupby("LabelID")["tradeoff"].mean()
 
-    p_ccgp = one_tailed_p_by_label(dat_ccgp, mu0=mu0)
-    p_xor = one_tailed_p_by_label(dat_xor, mu0=mu0)
-    p_feat = one_tailed_p_by_label(dat_feat, mu0=mu0)
+    p_P = one_tailed_p_by_label(dat_P, mu0=mu0)
+    p_WM = one_tailed_p_by_label(dat_WM, mu0=mu0)
 
-    all_labels = sorted(set(p_ccgp) | set(p_xor) | set(p_feat))
+    all_labels = sorted(set(p_P) | set(p_WM))
 
-    q_ccgp = fdr_qvals_from_pdict(p_ccgp, all_labels, alpha=0.05)
-    q_xor = fdr_qvals_from_pdict(p_xor, all_labels, alpha=0.05)
-    q_feat = fdr_qvals_from_pdict(p_feat, all_labels, alpha=0.05)
+    q_P = fdr_qvals_from_pdict(p_P, all_labels, alpha=0.05)
+    q_WM = fdr_qvals_from_pdict(p_WM, all_labels, alpha=0.05)
 
-    keep_mask = (q_feat < q_alpha) & ((q_ccgp < q_alpha) | (q_xor < q_alpha))
+    keep_mask = (q_P < q_alpha) & (q_WM < q_alpha)
     keep_dict = {int(lid): bool(k) for lid, k in zip(all_labels, keep_mask)}
 
     return tradeoff_by_label, keep_dict, t_index_name
@@ -651,7 +671,7 @@ def run_finegrained_surface(
         csv_files=csv_files,
         index=index,
         q_alpha=q_alpha,
-        mu0=0.5
+        mu0=0.0
     )
 
     vals_1idx, mask_1idx = make_1idx_arrays(
@@ -674,7 +694,7 @@ def run_finegrained_surface(
         "dorsal":    [0.49, 0.25, 0.44, 0.50],
     }
 
-    out_png = Path(out_dir) / f"figure_tradeoff_finegrained_LH_{t_index_name}.png"
+    out_png = Path(out_dir) / f"figure_tradeoff_finegrained_LH_{t_index_name}{SFX}.png"
     plot_left_hemisphere_grid(
         fsaverage=fsaverage,
         stat_map=lh_map,
@@ -796,6 +816,9 @@ def compute_parcel_distance_matrix_fslr32k(
         return np.load(D_cache)
 
     surf_L, surf_R = get_fslr32k_midthickness_paths()
+    # The dense geodesic matrices are recomputed below with Connectome Workbench (26 GB of text per
+    # hemisphere). They are also on Zenodo as float32 .npy (https://doi.org/10.5281/zenodo.24717612;
+    # its README shows how to convert them to these text files).
     dense_L = out_dir / f"fsLR32k_L_dense_{suffix}.txt"
     dense_R = out_dir / f"fsLR32k_R_dense_{suffix}.txt"
 
@@ -932,7 +955,7 @@ def run_pg_brainsmash_surface_geodesic_parcel(
         print(f"Spearman ρ = {spear_r:.3f} p = {spear_p:.3e}")
         print(f"BrainSMASH p (two-sided, Spearman) = {p_rho:.3f}")
 
-        out_png = Path(out_dir) / f"figure_PG{grad_index}_brainsmash_surface_{mode}_parcellated_{t_index_name}.png"
+        out_png = Path(out_dir) / f"figure_PG{grad_index}_brainsmash_surface_{mode}_parcellated_{t_index_name}{SFX}.png"
         plot_scatter_and_null(
             x=x,
             y=y,
@@ -951,7 +974,7 @@ def main():
     SEED = 0
 
     USE_ZVAL_FOR_GROUP = True
-    Q_ALPHA_MASK = 0.01
+    Q_ALPHA_MASK = 0.05
     EXCLUDE = 0
 
     IDS = [1, 2, 4, 5, 6, 7, 8, 9]
@@ -973,7 +996,24 @@ def main():
                  'PostCing', 'ACC/MPFC', 'OFC/Polar',
                  'InfFront', 'DLPFC']
 
-    index = int(input("tradeoff index? simple: 1; probit: 2\n> ").strip())
+    index = int(input("tradeoff index? simple: 1; probit: 2; diff2 (XOR2 - CCGP2, run-wise only): 3\n> ").strip())
+
+    # Input: 0 = 10-sample betas (decoding_summary/, condition_decoding.py)
+    #        1 = run-wise betas  (decoding_summary_runwise/, condition_decoding_runwise.py);
+    #            outputs get the suffix "_runwise"
+    global SFX
+    runwise = int(float(input("decoding input? 0:10-sample 1:run-wise\n> ").strip()))
+    summary_dir = "decoding_summary_runwise" if runwise == 1 else "decoding_summary"
+    SFX = "_runwise" if runwise == 1 else ""
+    if index == 3 and runwise != 1:
+        raise ValueError("index 3 (diff2) needs the run-wise decoding output (XOR2 / CCGP2 null columns)")
+
+    # ROI mask: 1 = keep ROIs / parcels whose face-vs-scene decoding has q < Q_ALPHA_MASK in both P and WM
+    # (default); 0 = keep all
+    mask_on = int(float(input("ROI mask? 1:on (face/scene in P and WM, q < 0.05) 0:off\n> ").strip()))
+    if mask_on == 0:
+        Q_ALPHA_MASK = np.inf     # FDR q can equal 1.0, so 1.0 would not keep every ROI
+        SFX += "_nomask"
 
     out_dir = "final_output"
     ensure_dir(out_dir)
@@ -987,7 +1027,7 @@ def main():
         use_zval_for_group=USE_ZVAL_FOR_GROUP,
         q_alpha_mask=Q_ALPHA_MASK,
         exclude=EXCLUDE,
-        base_dir="decoding_summary",
+        base_dir=summary_dir,
         out_dir=out_dir,
         chance=0.5,
         seed=SEED,
@@ -998,11 +1038,11 @@ def main():
     build_bigroi_scatter_from_csv(
         ids=IDS,
         roi_names=ABB_ROI_NAMES,
-        base_dir="decoding_summary",
+        base_dir=summary_dir,
         exclude=EXCLUDE,
         q_alpha_mask=Q_ALPHA_MASK,
         use_zval_for_group=USE_ZVAL_FOR_GROUP,
-        out_png=str(Path(out_dir) / "figure_scatter_ccgpvsxor.png"),
+        out_png=str(Path(out_dir) / f"figure_scatter_ccgpvsxor{SFX}.png"),
         out_tag_big="bigROI",  # <<< MUST match saving out_tag
     )
 
@@ -1010,7 +1050,7 @@ def main():
     # >>> NEW naming rule (must match saving out_tag for fine-grained)
     out_tag_small = "smallROI"
     csv_files_small = [
-        subject_csv_path("decoding_summary", out_tag_small, sid, EXCLUDE)
+        subject_csv_path(summary_dir, out_tag_small, sid, EXCLUDE)
         for sid in IDS
     ]
 

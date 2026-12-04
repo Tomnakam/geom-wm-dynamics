@@ -289,13 +289,20 @@ def compute_decoding_roi_stats_z(dfs, roi_names_local, outdir,
             ci=ci,
             rng=rng
         )
-        df_stats.to_csv(outdir / fname, index=False)
+        df_stats.to_csv(outdir / fname.replace(".csv", f"{SFX}.csv"), index=False)
 
 # =========================
 # I/O setup
 # =========================
 outdir = Path("final_output")
 outdir.mkdir(parents=True, exist_ok=True)
+
+# Input: 0 = 10-sample betas (decoding_summary/, condition_decoding.py)
+#        1 = run-wise betas  (decoding_summary_runwise/, condition_decoding_runwise.py);
+#            outputs get the suffix "_runwise"
+runwise = int(float(input("decoding input? 0:10-sample 1:run-wise ")))
+summary_dir = "decoding_summary_runwise" if runwise == 1 else "decoding_summary"
+SFX = "_runwise" if runwise == 1 else ""
 
 # =========================
 # Load data (plot always uses accuracy)
@@ -308,7 +315,7 @@ outdir.mkdir(parents=True, exist_ok=True)
 # Set out_tag here to whatever you used when saving.
 out_tag = "bigROI"  # <-- change as needed (e.g., "smallROI", "atlasBIG")
 
-dfs = load_subject_dfs(ids, exclude, out_tag=out_tag, base_dir="decoding_summary")
+dfs = load_subject_dfs(ids, exclude, out_tag=out_tag, base_dir=summary_dir)
 
 all_array, all_pvals_array, mean_values = stack_arrays(dfs, acc_columns, pval_columns)
 
@@ -320,7 +327,7 @@ compute_decoding_roi_stats_z(dfs, roi_names, outdir)
 print("\n[Saved decoding_stats_feature_z.csv, decoding_stats_ccgp_z.csv, decoding_stats_xor_z.csv]")
 
 # =========================
-# Figure 1: Feature / CCGP / XOR + ratio
+# Figure A: Feature / CCGP / XOR + ratio
 # =========================
 bar_cols = [0, 1, 2]
 bar_labels = ['Face vs Scene', 'CCGP', 'XOR']
@@ -454,8 +461,8 @@ for r, bar in enumerate(bars):
 
 ax2.set_ylabel('Cross-decoding ratio', fontsize=20)
 ax2.axhline(1, linestyle='--', color='gray', alpha=0.8)
-ax2.set_ylim(0.6, 1.1)
-yt2 = np.round(np.arange(0.6, 1.11, 0.1), 1)
+ax2.set_ylim(0.4, 1.2)
+yt2 = np.round(np.arange(0.4, 1.21, 0.1), 1)
 ax2.set_yticks(yt2)
 ax2.set_yticklabels([f"{t:.1f}" for t in yt2], fontsize=16)
 ax2.grid(True, linestyle='--', alpha=0.5)
@@ -467,11 +474,11 @@ ax1.margins(x=0.01)
 ax2.margins(x=0.0)
 fig.subplots_adjust(top=0.90, bottom=0.12, hspace=0.1)
 
-plt.savefig(outdir / "figure_decoding_main.png", dpi=300, bbox_inches="tight")
+plt.savefig(outdir / f"figure_decoding_main{SFX}.png", dpi=300, bbox_inches="tight")
 plt.close(fig)
 
 # =========================
-# Figure 1b: same as Figure 1 but without the cross-decoding ratio panel
+# Figure B: same as Figure A but without the cross-decoding ratio panel
 # =========================
 fig, ax1 = plt.subplots(figsize=(18, 6.5))
 
@@ -531,8 +538,93 @@ ax1.set_xticklabels(roi_names, rotation=45, ha='right', fontsize=16)
 ax1.margins(x=0.01)
 
 fig.subplots_adjust(top=0.90, bottom=0.28)
-plt.savefig(outdir / "figure_decoding_main_no_ratio.png", dpi=300, bbox_inches="tight")
+plt.savefig(outdir / f"figure_decoding_main_no_ratio{SFX}.png", dpi=300, bbox_inches="tight")
 plt.close(fig)
+
+# =========================
+# Figure C: Figure B with each subject's null mean subtracted (run-wise input only)
+#   Face vs Scene: ordinary null; CCGP: CCGP2 null; XOR: XOR2 null.
+#   Stars / filled markers: Face vs Scene from the ordinary test, CCGP / XOR from the CCGP2 / XOR2 tests.
+# =========================
+if runwise == 1:
+    def _col(name):   # subjects x ROI
+        return np.array([pd.to_numeric(df[name], errors="coerce").to_numpy(float) for df in dfs])
+
+    null_c = np.stack([
+        _col("Feature_Decoding_nullmean"),
+        (_col("CCGP2_nullmeanPtoWM") + _col("CCGP2_nullmeanWMtoP")) / 2,
+        (_col("XOR2_nullmeanPshuffle") + _col("XOR2_nullmeanWMshuffle")) / 2,
+    ], axis=2)
+    cen = all_array[:, :, bar_cols] - null_c                  # subjects x ROI x 3
+    mean_cen = np.nanmean(cen, axis=0)
+
+    pvals_c = np.stack([_col("Feature_Decoding_pval"), _col("CCGP2_Feature_Decoding_pval"),
+                        _col("XOR2_Decoding_pval")], axis=2)
+    subj_mask_c = subject_level_fdr_mask(pvals_c, [0, 1, 2], alpha=0.05)
+    q_ccgp2 = group_one_sample_test(dfs, roi_names, "CCGP2_Feature_Decoding_zval", use_zval=True)[1]
+    q_xor2 = group_one_sample_test(dfs, roi_names, "XOR2_Decoding_zval", use_zval=True)[1]
+    qvals_c = np.vstack([q_feat, q_ccgp2, q_xor2]).T
+
+    fig, ax1 = plt.subplots(figsize=(18, 6.5))
+
+    for j, col in enumerate(bar_cols):
+        offset = (j - (N - 1) / 2) * width
+
+        ax1.bar(
+            x + offset, mean_cen[:, j], width,
+            label=bar_labels[j], color=bar_colors[j],
+            edgecolor='black', linewidth=0.5
+        )
+
+        for s, marker in enumerate(markers_subjects[:n_subjects]):
+            c = subj_colors[s]
+            for r in range(n_roi):
+                px = x[r] + offset
+                py = cen[s, r, j]
+                if subj_mask_c[r, j, s]:
+                    ax1.scatter(px, py, facecolors=c, edgecolors=c,
+                                marker=marker, s=35, linewidth=0.8, alpha=0.85, zorder=5)
+                else:
+                    ax1.scatter(px, py, facecolors='none', edgecolors=c,
+                                marker=marker, s=35, linewidth=1.5, alpha=0.85, zorder=5)
+
+    ax1.set_ylabel('Accuracy − Null', fontsize=20)
+    ax1.axhline(0.0, linestyle='--', color='gray', linewidth=1.5)
+    ax1.set_ylim(-0.15, 0.45)
+    yt = np.round(np.arange(-0.1, 0.41, 0.1), 1)
+    ax1.set_yticks(yt)
+    ax1.set_yticklabels([f"{t:.1f}" for t in yt], fontsize=16)
+    ax1.grid(True, linestyle='--', alpha=0.5)
+
+    ymin, ymax = ax1.get_ylim()
+    star_margin = (ymax - ymin) * 0.025
+    star_base = ymax + star_margin * 0.8
+    star_step = star_margin * 0.9
+    for r in range(n_roi):
+        for j in range(3):
+            stars = q_to_stars(qvals_c[r, j])
+            if stars:
+                ax1.text(x[r], star_base + j * star_step, stars,
+                         ha='center', va='bottom', fontsize=20,
+                         color=bar_colors[j], clip_on=False)
+
+    filled = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
+                           markersize=8, label='Significant')
+    outline = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
+                            markersize=8, markerfacecolor='none', label='Not significant')
+    handles, labels_ = ax1.get_legend_handles_labels()
+    handles += [filled, outline]
+    ax1.legend(handles, labels_, loc='upper right', bbox_to_anchor=(1.0, -0.52),
+               frameon=True, fontsize=15, facecolor='white',
+               framealpha=0.8, edgecolor='gray', borderaxespad=0.0)
+
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(roi_names, rotation=45, ha='right', fontsize=16)
+    ax1.margins(x=0.01)
+
+    fig.subplots_adjust(top=0.90, bottom=0.28)
+    plt.savefig(outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
 # =========================
 # Figure 2/3: Task summary & Feature(P/WM) summary
@@ -543,7 +635,7 @@ plot_configs = [
         "cols": [3, 4],
         "labels": ["Perception vs Working Memory", "CCGP (Perception vs Working Memory)"],
         "colors": ["lightgray", "dimgray"],
-        "outfile": outdir / "figure_decoding_supple_task.png",
+        "outfile": outdir / f"figure_decoding_supple_task{SFX}.png",
         "chance": CHANCE["Task"]
     },
     {
@@ -551,7 +643,7 @@ plot_configs = [
         "cols": [5, 6],
         "labels": ["Face vs. Scene decoding (Encoding only)", "Face vs. Scene decoding (Maintenance only)"],
         "colors": ["lightgray", "dimgray"],
-        "outfile": outdir / "figure_decoding_supple_feature_separate.png",
+        "outfile": outdir / f"figure_decoding_supple_feature_separate{SFX}.png",
         "chance": CHANCE["Feature"]
     }
 ]
@@ -642,4 +734,4 @@ for cfg in plot_configs:
     fig.savefig(cfg["outfile"], dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-print("\n[All decoding figures and CSV stats saved under ./final_output]")
+print(f"\n[All decoding figures and CSV stats saved under ./final_output (suffix: '{SFX}')]")
