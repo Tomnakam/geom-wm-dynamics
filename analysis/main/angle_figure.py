@@ -65,6 +65,8 @@ CI = 95
 RNG = np.random.default_rng(42)
 
 OUTDIR = "final_output"
+GROUP_TEST = 1   # group t-test on: 1 = bootstrap z (default), 2 = angle above noise floor (deg); set in main()
+SFX = ""         # output-name suffix; "_deg" when GROUP_TEST == 2
 Path(OUTDIR).mkdir(parents=True, exist_ok=True)
 
 plt.rcParams.update({
@@ -128,6 +130,19 @@ def load_z_matrix(subIDs, exclude, roi_names, atlas_tag="atlasBIG", base_dir="an
         sid_used.append(sid)
     z_matrix = np.vstack(z_list)
     return z_matrix, sid_used
+
+
+def load_deg_matrix(subIDs, exclude, roi_names, atlas_tag="atlasBIG", base_dir="angle_summary"):
+    """Subjects x ROIs: mean bootstrap angle minus noise-floor angle (deg)."""
+    d_list = []
+    for sid in subIDs:
+        emp = np.asarray(_load_pickle(angle_path("empirical", sid, exclude, atlas_tag, base_dir=base_dir)), dtype=float)
+        nf = np.asarray(_load_pickle(angle_path("nf", sid, exclude, atlas_tag, base_dir=base_dir)), dtype=float).ravel()
+        d = emp.mean(axis=1) - nf
+        if d.size != len(roi_names):
+            raise ValueError(f"ROI count mismatch for sid={sid}: got {d.size}, expected {len(roi_names)}")
+        d_list.append(d)
+    return np.vstack(d_list), list(subIDs)
 
 
 def subjectwise_roi_fdr_from_z(z_matrix, alpha=0.05):
@@ -295,9 +310,9 @@ def make_main_figure(
 
     ax.set_xticks(x_bar)
     ax.set_xticklabels(roi_names, rotation=45, ha='right')
-    ax.set_ylabel('z-score (rotation)', fontsize=14)
+    ax.set_ylabel('z-score (rotation)' if GROUP_TEST == 1 else 'Angle above noise floor (deg)', fontsize=14)
 
-    ax.text(-0.05, 1.02, 'A', fontsize=24, transform=ax.transAxes, va='top', ha='left')
+    ax.text(-0.05, 1.04, 'A', fontsize=24, transform=ax.transAxes, va='bottom', ha='left')
 
     plt.tight_layout()
     ax.set_xlim(-0.5, len(roi_names) - 0.5)
@@ -439,9 +454,11 @@ def surface_visualize(exclude, subIDs, outdir, lh_path, rh_path, atlas_tag="atla
         arr = np.asarray(_load_pickle(z_path)).squeeze()
         dfs_z.append(pd.Series(arr, name=f"sub{sid}"))
 
-    file_stem = "figure_angle_finegrained"
+    file_stem = f"figure_angle_finegrained{SFX}"
     cbar_label = "t-value"
     z_mat = pd.concat(dfs_z, axis=1).values
+    if GROUP_TEST == 2:   # group t-test on the angle above noise floor (deg) instead of the bootstrap z
+        z_mat = load_deg_matrix(subIDs, exclude, list(range(z_mat.shape[0])), atlas_tag=atlas_tag, base_dir=base_dir)[0].T
 
     tvals, pvals_two = ttest_1samp(z_mat, popmean=0.0, axis=1, nan_policy='omit')
 
@@ -524,11 +541,17 @@ def run_part_a_angle_pipeline():
 
     nf_dict, emp_dict = load_nf_emp(subIDs=subIDs, exclude=exclude, atlas_tag=atlas_tag, base_dir="angle_summary")
     z_matrix, _ = load_z_matrix(subIDs=subIDs, exclude=exclude, roi_names=roi_names, atlas_tag=atlas_tag, base_dir="angle_summary")
+    # values for the group t-test and the plotted bars / points
+    if GROUP_TEST == 2:
+        group_matrix, _ = load_deg_matrix(subIDs=subIDs, exclude=exclude, roi_names=roi_names, atlas_tag=atlas_tag, base_dir="angle_summary")
+    else:
+        group_matrix = z_matrix
 
+    # subject-level significance always from the bootstrap z
     significant_matrix_fdr, sig_counts, categories = subjectwise_roi_fdr_from_z(z_matrix, alpha=ALPHA)
 
     df_stats = roi_stats_combined(
-        z_matrix=z_matrix,
+        z_matrix=group_matrix,
         roi_names=roi_names,
         alpha=ALPHA,
         n_boot=N_BOOT,
@@ -538,15 +561,15 @@ def run_part_a_angle_pipeline():
     df_stats["sig_count_subjectFDR"] = sig_counts
     df_stats["category"] = categories
 
-    out_csv = os.path.join(OUTDIR, "angle_stats.csv")
+    out_csv = os.path.join(OUTDIR, f"angle_stats{SFX}.csv")
     df_stats.to_csv(out_csv, index=False)
     print(df_stats)
 
-    out_main_png = os.path.join(OUTDIR, "figure_angle_main.png")
+    out_main_png = os.path.join(OUTDIR, f"figure_angle_main{SFX}.png")
     out_supp_png = os.path.join(OUTDIR, "figure_angle_supple.png")
 
     make_main_figure(
-        z_matrix=z_matrix,
+        z_matrix=group_matrix,
         roi_names=roi_names,
         markers_subjects=markers_subjects,
         significant_matrix_fdr=significant_matrix_fdr,
@@ -565,6 +588,10 @@ def run_part_a_angle_pipeline():
 
 
 def main():
+    global GROUP_TEST, SFX
+    GROUP_TEST = int(float(input("angle group test? 1: bootstrap z  2: angle above noise floor (deg)\n> ").strip()))
+    SFX = "_deg" if GROUP_TEST == 2 else ""
+
     run_part_a_angle_pipeline()
 
     lh_path = os.path.expanduser('atlas_label/lh.HCP-MMP1.annot')
