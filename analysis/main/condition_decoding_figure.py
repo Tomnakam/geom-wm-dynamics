@@ -478,153 +478,99 @@ plt.savefig(outdir / f"figure_decoding_main{SFX}.png", dpi=300, bbox_inches="tig
 plt.close(fig)
 
 # =========================
-# Figure B: same as Figure A but without the cross-decoding ratio panel
-# =========================
-fig, ax1 = plt.subplots(figsize=(18, 6.5))
-
-for j, col in enumerate(bar_cols):
-    offset = (j - (N - 1) / 2) * width
-
-    ax1.bar(
-        x + offset, mean_values[:, col], width,
-        label=bar_labels[j], color=bar_colors[j],
-        edgecolor='black', linewidth=0.5
-    )
-
-    for s, marker in enumerate(markers_subjects[:n_subjects]):
-        c = subj_colors[s]
-        for r in range(n_roi):
-            px = x[r] + offset
-            py = all_array[s, r, col]
-            if subj_mask[r, j, s]:
-                ax1.scatter(px, py, facecolors=c, edgecolors=c,
-                            marker=marker, s=35, linewidth=0.8, alpha=0.85, zorder=5)
-            else:
-                ax1.scatter(px, py, facecolors='none', edgecolors=c,
-                            marker=marker, s=35, linewidth=1.5, alpha=0.85, zorder=5)
-
-ax1.set_ylabel('Decoding accuracy', fontsize=20)
-ax1.axhline(0.5, linestyle='--', color='gray', linewidth=1.5)
-ax1.set_ylim(0.4, 0.9)
-yt = np.round(np.arange(0.4, 0.91, 0.1), 1)
-ax1.set_yticks(yt)
-ax1.set_yticklabels([f"{t:.1f}" for t in yt], fontsize=16)
-ax1.grid(True, linestyle='--', alpha=0.5)
-
-ymin, ymax = ax1.get_ylim()
-star_margin = (ymax - ymin) * 0.025
-star_base = ymax + star_margin * 0.8
-star_step = star_margin * 0.9
-for r in range(n_roi):
-    for j in range(3):
-        stars = q_to_stars(qvals_group[r, j])
-        if stars:
-            ax1.text(x[r], star_base + j * star_step, stars,
-                     ha='center', va='bottom', fontsize=20,
-                     color=bar_colors[j], clip_on=False)
-
-filled = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
-                       markersize=8, label='Significant')
-outline = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
-                        markersize=8, markerfacecolor='none', label='Not significant')
-handles, labels_ = ax1.get_legend_handles_labels()
-handles += [filled, outline]
-ax1.legend(handles, labels_, loc='upper right',
-           frameon=True, fontsize=15, facecolor='white',
-           framealpha=0.8, edgecolor='gray', borderaxespad=0.8)
-
-ax1.set_xticks(x)
-ax1.set_xticklabels(roi_names, rotation=45, ha='right', fontsize=16)
-ax1.margins(x=0.01)
-
-fig.subplots_adjust(top=0.90, bottom=0.28)
-plt.savefig(outdir / f"figure_decoding_main_no_ratio{SFX}.png", dpi=300, bbox_inches="tight")
-plt.close(fig)
-
-# =========================
-# Figure C: Figure B with each subject's null mean subtracted (run-wise input only)
-#   Face vs Scene: ordinary null; CCGP: CCGP2 null; XOR: XOR2 null.
-#   Stars / filled markers: Face vs Scene from the ordinary test, CCGP / XOR from the CCGP2 / XOR2 tests.
+# Figure B: two-row bar plot (run-wise input only; the 10-sample summaries have no XOR2 / CCGP2 nulls)
+#   Top: Face vs Scene decoded within perception (P) and within maintenance (WM).
+#   Bottom: CCGP and XOR.
+#   Bars = mean over subjects; markers = subjects (filled = subject-level BH over ROIs, q < .05);
+#   stars = group one-tailed t-test of permutation z vs 0, BH over ROIs.
+#   CCGP / XOR markers and stars use the CCGP2 / XOR2 tests in both versions (the null obtained by shuffling the
+#   labels of one phase only). Colours match Fig 4B (blue = CCGP, red = XOR).
 # =========================
 if runwise == 1:
     def _col(name):   # subjects x ROI
         return np.array([pd.to_numeric(df[name], errors="coerce").to_numpy(float) for df in dfs])
 
-    null_c = np.stack([
-        _col("Feature_Decoding_nullmean"),
-        (_col("CCGP2_nullmeanPtoWM") + _col("CCGP2_nullmeanWMtoP")) / 2,
-        (_col("XOR2_nullmeanPshuffle") + _col("XOR2_nullmeanWMshuffle")) / 2,
-    ], axis=2)
-    cen = all_array[:, :, bar_cols] - null_c                  # subjects x ROI x 3
-    mean_cen = np.nanmean(cen, axis=0)
+    # label, accuracy column, p column (subject level), z column (group test), null mean (subjects x ROI), colour
+    two_row_bars = [
+        ("Face vs Scene (P)", "Feature_Decoding_Accuracy(P)", "Feature_Decoding_pval(P)", "Feature_Decoding_zval(P)",
+         _col("Feature_Decoding_nullmean(P)"), "#b7dfae"),
+        ("Face vs Scene (WM)", "Feature_Decoding_Accuracy(WM)", "Feature_Decoding_pval(WM)", "Feature_Decoding_zval(WM)",
+         _col("Feature_Decoding_nullmean(WM)"), "#5fa35a"),
+        ("CCGP", "CCGP_Feature_Decoding_Accuracy", "CCGP2_Feature_Decoding_pval", "CCGP2_Feature_Decoding_zval",
+         (_col("CCGP2_nullmeanPtoWM") + _col("CCGP2_nullmeanWMtoP")) / 2, plt.cm.coolwarm(0.15)),
+        ("XOR", "XOR_Decoding_Accuracy", "XOR2_Decoding_pval", "XOR2_Decoding_zval",
+         (_col("XOR2_nullmeanPshuffle") + _col("XOR2_nullmeanWMshuffle")) / 2, plt.cm.coolwarm(0.85)),
+    ]
 
-    pvals_c = np.stack([_col("Feature_Decoding_pval"), _col("CCGP2_Feature_Decoding_pval"),
-                        _col("XOR2_Decoding_pval")], axis=2)
-    subj_mask_c = subject_level_fdr_mask(pvals_c, [0, 1, 2], alpha=0.05)
-    q_ccgp2 = group_one_sample_test(dfs, roi_names, "CCGP2_Feature_Decoding_zval", use_zval=True)[1]
-    q_xor2 = group_one_sample_test(dfs, roi_names, "XOR2_Decoding_zval", use_zval=True)[1]
-    qvals_c = np.vstack([q_feat, q_ccgp2, q_xor2]).T
+    def plot_two_row(centered, ylim, ylabel, star_step, outfile, ylim_bottom=None):
+        """centered=False: accuracy (chance line 0.5); True: accuracy minus each subject's null mean (line 0).
+        ylim_bottom: y range of the bottom panel if it differs from ylim. The bottom panel is then shortened so that
+        one y unit has the same length in both panels; margins, gap and top-panel height stay as in the default."""
+        width_2 = 0.36
+        if ylim_bottom is None:
+            ylim_bottom = ylim
+            fig, axes = plt.subplots(2, 1, figsize=(20, 11.5), sharex=True, gridspec_kw={"hspace": 0.23})
+            adjust = dict(top=0.94, bottom=0.26)
+        else:
+            # default geometry in inches: top margin 0.06 * 11.5, bottom margin 0.26 * 11.5, two panels + gap = 0.68 * 11.5
+            m_top, m_bot = 0.06 * 11.5, 0.26 * 11.5
+            h_top = 0.68 * 11.5 / 2.23
+            gap = 0.23 * h_top
+            h_bot = h_top * (ylim_bottom[1] - ylim_bottom[0]) / (ylim[1] - ylim[0])
+            H = m_top + h_top + gap + h_bot + m_bot
+            fig, axes = plt.subplots(2, 1, figsize=(20, H), sharex=True,
+                                     gridspec_kw={"hspace": gap / ((h_top + h_bot) / 2),
+                                                  "height_ratios": [h_top, h_bot]})
+            adjust = dict(top=1 - m_top / H, bottom=m_bot / H)
+        for ax, group, ylim_ax in zip(axes, (two_row_bars[:2], two_row_bars[2:]), (ylim, ylim_bottom)):
+            n_bar = len(group)
+            for j, (lab, acc_col, p_col, z_col, null, colr) in enumerate(group):
+                vals = _col(acc_col) - (null if centered else 0)
+                offset = (j - (n_bar - 1) / 2) * width_2
+                subj_sig = subject_level_fdr_mask(_col(p_col)[:, :, None], [0], alpha=0.05)[:, 0, :]   # ROI x subject
+                ax.bar(x + offset, np.nanmean(vals, axis=0), width_2, label=lab, color=colr,
+                       edgecolor="black", linewidth=0.5)
+                for s, marker in enumerate(markers_subjects[:n_subjects]):
+                    c = subj_colors[s]
+                    for r in range(n_roi):
+                        ax.scatter(x[r] + offset, vals[s, r], facecolors=c if subj_sig[r, s] else "none",
+                                   edgecolors=c, marker=marker, s=30, linewidth=1.0, alpha=0.85, zorder=5)
+                q = group_one_sample_test(dfs, roi_names, z_col, use_zval=True)[1]
+                for r in range(n_roi):
+                    stars = q_to_stars(q[r])
+                    if stars:   # left bar's stars on top
+                        ax.text(x[r], ylim_ax[1] + 0.005 + star_step * (n_bar - 1 - j), stars, ha="center",
+                                va="bottom", fontsize=21, color=colr, clip_on=False)
+            ax.axhline(0.0 if centered else 0.5, linestyle="--", color="gray", linewidth=1.5)
+            ax.set_ylim(*ylim_ax)
+            ax.set_yticks(np.round(np.arange(-0.1 if centered else ylim_ax[0], ylim_ax[1] + 0.01, 0.1), 1))
+            ax.tick_params(axis="y", labelsize=16)
+            ax.set_ylabel(ylabel, fontsize=18)
+            ax.grid(True, linestyle="--", alpha=0.5)
+            ax.margins(x=0.01)
+            handles, labels_ = ax.get_legend_handles_labels()
+            if ax is axes[0]:
+                handles += [mlines.Line2D([], [], color="black", marker="o", linestyle="None", markersize=8),
+                            mlines.Line2D([], [], color="black", marker="o", linestyle="None", markersize=8,
+                                          markerfacecolor="none")]
+                labels_ += ["Significant", "Not significant"]
+            ax.legend(handles, labels_, loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=14)
+        axes[1].set_xticks(x)
+        axes[1].set_xticklabels(roi_names, rotation=45, ha="right", fontsize=15)
+        fig.subplots_adjust(left=0.06, right=0.86, **adjust)
+        fig.savefig(outfile, dpi=300)
+        plt.close(fig)
 
-    fig, ax1 = plt.subplots(figsize=(18, 6.5))
+    plot_two_row(False, (0.3, 1.0), "Decoding accuracy", 0.042,
+                 outdir / f"figure_decoding_main_no_ratio{SFX}.png")
 
-    for j, col in enumerate(bar_cols):
-        offset = (j - (N - 1) / 2) * width
-
-        ax1.bar(
-            x + offset, mean_cen[:, j], width,
-            label=bar_labels[j], color=bar_colors[j],
-            edgecolor='black', linewidth=0.5
-        )
-
-        for s, marker in enumerate(markers_subjects[:n_subjects]):
-            c = subj_colors[s]
-            for r in range(n_roi):
-                px = x[r] + offset
-                py = cen[s, r, j]
-                if subj_mask_c[r, j, s]:
-                    ax1.scatter(px, py, facecolors=c, edgecolors=c,
-                                marker=marker, s=35, linewidth=0.8, alpha=0.85, zorder=5)
-                else:
-                    ax1.scatter(px, py, facecolors='none', edgecolors=c,
-                                marker=marker, s=35, linewidth=1.5, alpha=0.85, zorder=5)
-
-    ax1.set_ylabel('Accuracy − Null', fontsize=20)
-    ax1.axhline(0.0, linestyle='--', color='gray', linewidth=1.5)
-    ax1.set_ylim(-0.15, 0.45)
-    yt = np.round(np.arange(-0.1, 0.41, 0.1), 1)
-    ax1.set_yticks(yt)
-    ax1.set_yticklabels([f"{t:.1f}" for t in yt], fontsize=16)
-    ax1.grid(True, linestyle='--', alpha=0.5)
-
-    ymin, ymax = ax1.get_ylim()
-    star_margin = (ymax - ymin) * 0.025
-    star_base = ymax + star_margin * 0.8
-    star_step = star_margin * 0.9
-    for r in range(n_roi):
-        for j in range(3):
-            stars = q_to_stars(qvals_c[r, j])
-            if stars:
-                ax1.text(x[r], star_base + j * star_step, stars,
-                         ha='center', va='bottom', fontsize=20,
-                         color=bar_colors[j], clip_on=False)
-
-    filled = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
-                           markersize=8, label='Significant')
-    outline = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
-                            markersize=8, markerfacecolor='none', label='Not significant')
-    handles, labels_ = ax1.get_legend_handles_labels()
-    handles += [filled, outline]
-    ax1.legend(handles, labels_, loc='upper right', bbox_to_anchor=(1.0, -0.52),
-               frameon=True, fontsize=15, facecolor='white',
-               framealpha=0.8, edgecolor='gray', borderaxespad=0.0)
-
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(roi_names, rotation=45, ha='right', fontsize=16)
-    ax1.margins(x=0.01)
-
-    fig.subplots_adjust(top=0.90, bottom=0.28)
-    plt.savefig(outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png", dpi=300, bbox_inches="tight")
-    plt.close(fig)
+# =========================
+# Figure C: Figure B with each subject's null mean subtracted (run-wise input only)
+#   Face vs Scene (P / WM): ordinary null of each; CCGP: CCGP2 null; XOR: XOR2 null.
+# =========================
+if runwise == 1:
+    plot_two_row(True, (-0.15, 0.5), "Accuracy − null", 0.040,
+                 outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png", ylim_bottom=(-0.15, 0.3))
 
 # =========================
 # Figure 2/3: Task summary & Feature(P/WM) summary
