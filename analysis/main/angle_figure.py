@@ -8,8 +8,7 @@ import matplotlib.pyplot as plt
 import matplotlib as mpl
 
 import nibabel as nib
-from nilearn import plotting
-from nilearn.datasets import fetch_surf_fsaverage
+from surface_render import render_lh_6view, canvas_figure   # surface rendering (Fig 2B)
 
 from scipy import stats
 from scipy.stats import norm
@@ -78,7 +77,6 @@ plt.rcParams.update({
     "axes.titlesize": 18
 })
 
-fsaverage = fetch_surf_fsaverage(mesh="fsaverage")
 
 
 def _load_pickle(path: str):
@@ -467,72 +465,27 @@ def surface_visualize(exclude, subIDs, outdir, lh_path, rh_path, atlas_tag="atla
 
     reject, qvals = fdrcorrection(pvals_one, alpha=0.05)
 
-    mask_all = np.isfinite(tvals)
-    tval_1idx = np.concatenate([[np.nan], tvals])
+    # colour: GROUP_TEST 2 = mean angle above noise floor over subjects (deg, fixed range 0-60);
+    #         GROUP_TEST 1 = t value (range 0 to the 99th percentile). Negative values are shown as 0.
+    if GROUP_TEST == 2:
+        parcel_val = np.nanmean(z_mat, axis=1)
+        cbar_label, ticks = "Angle above noise floor (deg)", [0, 20, 40, 60]
+    else:
+        parcel_val = tvals
+        ticks = None
+    val_1idx = np.concatenate([[np.nan], parcel_val])                # index 0 = unlabelled (medial wall)
+    lh_tex = np.where(left_labels_array > 0, val_1idx[left_labels_array], np.nan)
+    lh_tex = np.where(lh_tex < 0, 0, lh_tex)
+    vmax = 60.0 if GROUP_TEST == 2 else float(np.nanquantile(lh_tex, 0.99))
 
-    lh_tex = tval_1idx[left_labels_array]
-    mask_left = mask_all[left_labels_array - 1]
-    lh_tex_masked = np.where(mask_left, lh_tex, np.nan)
+    sig_1idx = np.concatenate([[False], reject])
+    lh_sig = np.where((left_labels_array > 0) & sig_1idx[left_labels_array], left_labels_array, 0)
 
-    lh_tex_masked = np.where(lh_tex_masked < 0, 0, lh_tex_masked)
-
-    vmax = np.nanquantile(lh_tex_masked, 0.99)
-    vmin = np.nanquantile(lh_tex_masked, 0.01)
-
-    regions_indices = (np.where(reject)[0] + 1).tolist()
-    contour_colors = ['magenta'] * len(regions_indices)
-
-    views = ['lateral', 'dorsal', 'anterior', 'medial', 'ventral', 'posterior']
-
-    axes_coords = {
-        "anterior":  [0.01, 0.33, 0.44, 0.60],
-        "posterior": [0.69, 0.33, 0.44, 0.60],
-        "lateral":   [0.21, 0.51, 0.44, 0.5],
-        "ventral":   [0.21, 0.25, 0.44, 0.5],
-        "medial":    [0.49, 0.51, 0.44, 0.5],
-        "dorsal":    [0.49, 0.25, 0.44, 0.5]
-    }
-
-    fig = plt.figure(figsize=(18, 12))
-
-    for view in views:
-        ax = fig.add_axes(axes_coords[view], projection='3d')
-
-        plotting.plot_surf_stat_map(
-            surf_mesh=fsaverage.infl_left,
-            stat_map=lh_tex_masked,
-            bg_map=fsaverage.sulc_left,
-            hemi='left',
-            view=view,
-            cmap='viridis',
-            symmetric_cbar=False,
-            vmax=vmax, vmin=vmin,
-            colorbar=False,
-            axes=ax
-        )
-        ax.set_facecolor('none')
-
-        if len(regions_indices) > 0:
-            plotting.plot_surf_contours(
-                surf_mesh=fsaverage.infl_left,
-                roi_map=left_labels_array,
-                levels=regions_indices,
-                figure=fig,
-                colors=contour_colors,
-                view=view,
-                axes=ax
-            )
-
-    norm_c = mpl.colors.Normalize(vmin=0, vmax=vmax)
-    cbar_ax = fig.add_axes([0.07, 0.45, 0.02, 0.45])
-    colorbar = mpl.colorbar.ColorbarBase(cbar_ax, cmap='viridis', norm=norm_c)
-    colorbar.set_label(cbar_label, fontsize=25)
-    colorbar.ax.tick_params(labelsize=20)
-
-    fig.text(0.1, 0.95, 'B', fontsize=30, va='top', ha='left')
+    canvas = render_lh_6view(lh_tex, "viridis", 0, vmax, outline_labels=lh_sig, outline_color="white")
+    fig, _ = canvas_figure(canvas, "viridis", 0, vmax, cbar_label, ticks=ticks, panel="B")
 
     out_png = os.path.join(outdir, f"{file_stem}.png")
-    plt.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_png, dpi=150)                                     # 1 canvas pixel = 1 output pixel
     plt.close(fig)
 
 

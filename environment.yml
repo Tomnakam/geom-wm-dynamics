@@ -19,6 +19,9 @@ dependencies:
       - setuptools
       - netneurotools
       - brainsmash
+      - surfplot==0.2.0      # surface figures (brain maps); pulls in brainspace and vtk
+      - brainspace==0.3.0
+      - vtk==9.6.2
 # NOTE: GLMsingle (and its dependency fracridge) are required ONLY to regenerate
 # beta maps from raw data (analysis/GLM/surfaceGLMsingle.py). They are NOT needed
 # to run the demos or the main analyses, which use precomputed beta maps.

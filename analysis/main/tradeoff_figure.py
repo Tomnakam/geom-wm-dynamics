@@ -27,8 +27,7 @@ import matplotlib as mpl
 from scipy.stats import norm, ttest_1samp, pearsonr, spearmanr
 from statsmodels.stats.multitest import fdrcorrection
 
-from nilearn import plotting
-from nilearn.datasets import fetch_surf_fsaverage
+from surface_render import render_lh_6view, canvas_figure   # surface rendering (Fig 4B)
 
 from neuromaps.datasets import fetch_annotation, fetch_fslr
 from netneurotools import datasets as nntdata
@@ -616,39 +615,37 @@ def symmetric_vmin_vmax(stat_map, fallback=1.0):
     return -vabs, vabs
 
 
-def plot_left_hemisphere_grid(fsaverage, stat_map, out_png, views, axes_coords,
-                             cmap="coolwarm", label="Tradeoff index", panel="B"):
-    vmin, vmax = symmetric_vmin_vmax(stat_map)
+def plot_left_hemisphere_surfplot(stat_map, out_png, outline_labels=None,
+                                  cmap="coolwarm", label="Tradeoff index", panel="B"):
+    """Fig 4B: left hemisphere in the 6-view surfplot layout (surface_render.py). Colour range symmetric around 0,
+    the largest |value| rounded up to 0.05; vertices outside the mask (NaN) show the dark sulcal background only.
+    outline_labels: per-vertex parcel ids to outline in black (0 = none), e.g. the P & WM mask on the no-mask map.
+    Arrows at both ends of the colourbar: negative = Stability (CCGP > XOR), positive = Flexibility (XOR > CCGP)."""
+    _, vabs = symmetric_vmin_vmax(stat_map)
+    vabs = float(np.ceil(vabs * 20) / 20)
+    bg = mpl.colors.LinearSegmentedColormap.from_list("bg", [(0.30, 0.30, 0.30), (0.45, 0.45, 0.45)])  # dark sulc
 
-    fig = plt.figure(figsize=(18, 12))
-    for view in views:
-        ax = fig.add_axes(axes_coords[view], projection="3d")
-        plotting.plot_surf_stat_map(
-            surf_mesh=fsaverage.infl_left,
-            stat_map=stat_map,
-            bg_map=fsaverage.sulc_left,
-            hemi="left",
-            view=view,
-            cmap=cmap,
-            colorbar=False,
-            vmin=vmin,
-            vmax=vmax,
-            symmetric_cbar=False,
-            axes=ax,
-        )
-        ax.set_facecolor("none")
+    canvas = render_lh_6view(np.nan_to_num(stat_map, nan=0.0), cmap, -vabs, vabs,
+                             outline_labels=outline_labels, outline_color="black",
+                             bg_cmap=bg, zero_transparent=True)
+    fig, cax = canvas_figure(canvas, cmap, -vabs, vabs, label, ticks=[-vabs, 0, vabs],
+                             ticklabels=[f"−{vabs:g}", "0", f"{vabs:g}"], panel=panel)
 
-    norm_c = mpl.colors.Normalize(vmin=vmin, vmax=vmax)
-    cbar_ax = fig.add_axes([0.07, 0.45, 0.02, 0.45])
-    cb = mpl.colorbar.ColorbarBase(cbar_ax, cmap=cmap, norm=norm_c)
-    cb.set_label(label, fontsize=25)
-    cb.ax.tick_params(labelsize=20)
-
-    fig.text(0.1, 0.95, str(panel), fontsize=30, va="top", ha="left")
+    pos = cax.get_position()   # direction labels with long arrows at both ends of the colourbar
+    arrow_len, gap_x, yc = 0.06, 0.008, pos.y0 + pos.height / 2
+    arrow = dict(arrowstyle="-|>", lw=3, color="black", mutation_scale=30)
+    fig.add_artist(mpl.patches.FancyArrowPatch((pos.x0 - gap_x, yc), (pos.x0 - gap_x - arrow_len, yc),
+                                               transform=fig.transFigure, **arrow))
+    fig.add_artist(mpl.patches.FancyArrowPatch((pos.x1 + gap_x, yc), (pos.x1 + gap_x + arrow_len, yc),
+                                               transform=fig.transFigure, **arrow))
+    fig.text(pos.x0 - 2 * gap_x - arrow_len, yc, "Stability\n(CCGP > XOR)", ha="right", va="center",
+             multialignment="center", fontsize=30)
+    fig.text(pos.x1 + 2 * gap_x + arrow_len, yc, "Flexibility\n(XOR > CCGP)", ha="left", va="center",
+             multialignment="center", fontsize=30)
 
     out_png = Path(out_png)
     ensure_dir(out_png.parent)
-    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_png, dpi=150)          # 1 canvas pixel = 1 output pixel
     plt.close(fig)
 
 
@@ -659,8 +656,10 @@ def run_finegrained_surface(
     lh_annot_path,
     rh_annot_path,
     out_dir="final_output",
-    q_alpha=0.01
+    q_alpha=0.01,
+    outline_q_alpha=None
 ):
+    """outline_q_alpha: if given (no-mask run), parcels that pass the P & WM mask at this q are outlined in black."""
     ensure_dir(out_dir)
 
     left_labels_array, _, names = nib.freesurfer.read_annot(os.path.expanduser(lh_annot_path))
@@ -682,25 +681,22 @@ def run_finegrained_surface(
     )
     lh_map = vertex_stat_map(left_labels_array, vals_1idx, mask_1idx)
 
-    fsaverage = fetch_surf_fsaverage(mesh="fsaverage")
-
-    views = ["lateral", "dorsal", "anterior", "medial", "ventral", "posterior"]
-    axes_coords = {
-        "anterior":  [0.01, 0.33, 0.44, 0.60],
-        "posterior": [0.69, 0.33, 0.44, 0.60],
-        "lateral":   [0.21, 0.51, 0.44, 0.50],
-        "ventral":   [0.21, 0.25, 0.44, 0.50],
-        "medial":    [0.49, 0.51, 0.44, 0.50],
-        "dorsal":    [0.49, 0.25, 0.44, 0.50],
-    }
+    outline_labels = None
+    if outline_q_alpha is not None:
+        _, keep_outline, _ = build_finegrained_tradeoff_and_mask(
+            ids=sub_ids, csv_files=csv_files, index=index, q_alpha=outline_q_alpha, mu0=0.0
+        )
+        kept_1idx = np.zeros(int(left_labels_array.max()) + 1, dtype=bool)
+        for lid, ok in keep_outline.items():
+            if 1 <= int(lid) < kept_1idx.size:
+                kept_1idx[int(lid)] = bool(ok)
+        outline_labels = np.where(kept_1idx[left_labels_array], left_labels_array, 0)
 
     out_png = Path(out_dir) / f"figure_tradeoff_finegrained_LH_{t_index_name}{SFX}.png"
-    plot_left_hemisphere_grid(
-        fsaverage=fsaverage,
+    plot_left_hemisphere_surfplot(
         stat_map=lh_map,
         out_png=str(out_png),
-        views=views,
-        axes_coords=axes_coords,
+        outline_labels=outline_labels,
         cmap="coolwarm",
         label="Tradeoff index",
         panel="B"
@@ -712,6 +708,34 @@ def run_finegrained_surface(
 # =============================================================================
 # PG means (fsLR32k; Margulies gradients)
 # =============================================================================
+# Yeo et al. (2011) 7 networks; colours = lighter versions of the Yeo network colours
+YEO7_NETWORKS = ["Visual", "Somatomotor", "Dorsal Attention", "Ventral Attention",
+                 "Limbic", "Frontoparietal", "Default"]
+YEO7_COLORS = {"Visual": "#672f68", "Somatomotor": "#729abf", "Dorsal Attention": "#109747",
+               "Ventral Attention": "#de68c8", "Limbic": "#d4e3bc", "Frontoparietal": "#f6bd4c",
+               "Default": "#e57881"}
+
+
+def yeo7_networks_of_parcels(lh_mmp_annot="atlas_label/lh.HCP-MMP1.annot",
+                             rh_mmp_annot="atlas_label/rh.HCP-MMP1.annot", n_parcels=180):
+    """Yeo 7 network of each HCP-MMP1 parcel (label 1..n_parcels): majority vote over the parcel's
+    fsaverage vertices, both hemispheres, medial wall excluded. The Yeo annot files come with FreeSurfer
+    ($FREESURFER_HOME/subjects/fsaverage/label/{lh,rh}.Yeo2011_7Networks_N1000.annot)."""
+    fs_home = os.environ.get("FREESURFER_HOME")
+    if not fs_home:
+        raise RuntimeError("FREESURFER_HOME is not set (needed for the Yeo 7 network annot files)")
+    yeo_dir = Path(fs_home) / "subjects" / "fsaverage" / "label"
+    mmp = np.concatenate([nib.freesurfer.read_annot(p)[0] for p in (lh_mmp_annot, rh_mmp_annot)])
+    yeo = np.concatenate([nib.freesurfer.read_annot(str(yeo_dir / f"{h}.Yeo2011_7Networks_N1000.annot"))[0]
+                          for h in ("lh", "rh")])
+    nets = []
+    for p in range(1, n_parcels + 1):
+        net_of_vertices = yeo[(mmp == p) & (yeo > 0)]          # Yeo label (1-7) of the parcel's vertices
+        counts = np.bincount(net_of_vertices, minlength=8)[1:]  # number of vertices in networks 1..7
+        nets.append(YEO7_NETWORKS[int(counts.argmax())])        # majority network
+    return np.array(nets)
+
+
 def load_mmp_labels_fslr32k():
     mmp = nntdata.fetch_mmpall()
     lh = nib.load(mmp[0]).darrays[0].data.astype(int)  # LH labels: 181..360
@@ -872,11 +896,22 @@ def build_tradeoff_vector_180(tradeoff_by_label, keep_dict=None, n_parcels=180):
     return trade_all, alive_mask
 
 
-def plot_scatter_and_null(x, y, null, obs, out_png, xlabel, ylabel):
+def plot_scatter_and_null(x, y, null, obs, out_png, xlabel, ylabel, groups=None):
+    """groups: optional Yeo 7 network name of each point; the points are then coloured by network
+    (YEO7_COLORS) and a legend is added. Without groups, all points are black."""
     fig, axes = plt.subplots(1, 2, figsize=(11, 5))
 
     ax1 = axes[0]
-    ax1.scatter(x, y, s=40, alpha=0.9, color="black")
+    if groups is None:
+        ax1.scatter(x, y, s=40, alpha=0.9, color="black")
+    else:
+        groups = np.asarray(groups)
+        for net in YEO7_NETWORKS:
+            m = groups == net
+            if m.any():
+                ax1.scatter(x[m], y[m], s=40, alpha=0.9, color=YEO7_COLORS[net],
+                            edgecolor="black", linewidth=0.4, label=net)
+        ax1.legend(fontsize=9, frameon=True, loc="best")
     if x.size >= 2:
         coef = np.polyfit(x, y, 1)
         xfit = np.linspace(x.min(), x.max(), 100)
@@ -927,6 +962,7 @@ def run_pg_brainsmash_surface_geodesic_parcel(
     )
 
     trade_all, alive_mask = build_tradeoff_vector_180(tradeoff_by_label, keep_dict, n_parcels=180)
+    networks = yeo7_networks_of_parcels()   # Yeo 7 network of parcels 1..180, for colouring the scatter
 
     gen = Base(x=trade_all, D=D, seed=seed)
     surrogates = gen(n=n_sur)
@@ -964,6 +1000,7 @@ def run_pg_brainsmash_surface_geodesic_parcel(
             out_png=str(out_png),
             xlabel=f"PG{grad_index} score",
             ylabel="Tradeoff index",
+            groups=networks[idx],
         )
 
 
@@ -1061,7 +1098,8 @@ def main():
         lh_annot_path="atlas_label/lh.HCP-MMP1.annot",
         rh_annot_path="atlas_label/rh.HCP-MMP1.annot",
         out_dir=out_dir,
-        q_alpha=Q_ALPHA_MASK
+        q_alpha=Q_ALPHA_MASK,
+        outline_q_alpha=0.05 if mask_on == 0 else None   # no-mask map: outline the P & WM mask (q < .05)
     )
 
     # 3) Parcel-wise BrainSMASH + PG
