@@ -200,6 +200,10 @@ for i in range(nRuns):
     # Fill regressors (boxcars)
     for _, row in event_df.iterrows():
         onset, duration, trial_type = row["onset"], row["duration"], row["trial_type"]
+        # Logged P/WM durations are ~10.008 s; round to whole seconds so every trial spans the same
+        # number of 1-s samples (otherwise a few trials get 11 and break the 10-sample averaging).
+        if trial_type != "TestResp":
+            duration = round(duration)
         start_idx = np.searchsorted(time_points, onset)
         end_idx = np.searchsorted(time_points, onset + duration)
         dm.loc[time_points[start_idx:end_idx], trial_type] = 1
