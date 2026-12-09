@@ -109,13 +109,13 @@ def tradeoff_simple(acc_xor, acc_ccgp, eps=EPS):
     return np.log(acc_xor / acc_ccgp)
 
 
-def tradeoff_probit(acc_feat, acc_ccgp, acc_xor, eps=EPS):
-    z_feat = safe_ppf(acc_feat)
-    z_ccgp = safe_ppf(acc_ccgp)
-    z_xor = safe_ppf(acc_xor)
-
-    denom = np.where(np.abs(z_feat) < eps, np.nan, z_feat)
-    return (z_xor / denom) - (z_ccgp / denom)
+# def tradeoff_probit(acc_feat, acc_ccgp, acc_xor, eps=EPS):
+#     z_feat = safe_ppf(acc_feat)
+#     z_ccgp = safe_ppf(acc_ccgp)
+#     z_xor = safe_ppf(acc_xor)
+#
+#     denom = np.where(np.abs(z_feat) < eps, np.nan, z_feat)
+#     return (z_xor / denom) - (z_ccgp / denom)
 
 
 def tradeoff_diff2(acc_ccgp, acc_xor, null_ccgp2, null_xor2):
@@ -136,11 +136,11 @@ def null2_from_df(df):
 def compute_tradeoff(acc_feat, acc_ccgp, acc_xor, index: int, null_xor2=None, null_ccgp2=None):
     if index == 1:
         return tradeoff_simple(acc_xor, acc_ccgp), "simple"
-    if index == 2:
-        return tradeoff_probit(acc_feat, acc_ccgp, acc_xor), "probit"
+    # if index == 2:
+    #     return tradeoff_probit(acc_feat, acc_ccgp, acc_xor), "probit"
     if index == 3:
         return tradeoff_diff2(acc_ccgp, acc_xor, null_ccgp2, null_xor2), "diff2"
-    raise ValueError("index must be 1 (simple), 2 (probit) or 3 (diff2)")
+    raise ValueError("index must be 1 (simple) or 3 (diff2)")
 
 
 # =============================================================================
@@ -298,8 +298,9 @@ def plot_tradeoff_scatter(stats, dat_agg, subject_ids, markers, out_png,
     ax.set_ylabel(ylabel)
     ax.set_xlim(-0.7, len(rois) - 0.3)
     ax.axhline(0, color="gray", linestyle="--", linewidth=1, alpha=0.7)
-    ax.text(-0.05, 1.05, str(panel_label),
-            transform=ax.transAxes, fontsize=18, va="top", ha="left")
+    if panel_label:   # None: no letter (panel of the composed Figure 4)
+        ax.text(-0.05, 1.05, str(panel_label),
+                transform=ax.transAxes, fontsize=18, va="top", ha="left")
 
     fig.tight_layout()
     fig.savefig(out_png, dpi=200, bbox_inches="tight")
@@ -375,7 +376,7 @@ def run_bigroi_tradeoff(
     stats_out = Path(out_dir) / f"tradeoff_{t_index_name}_bigroi_stats{SFX}.csv"
     stats.to_csv(stats_out, index=False)
 
-    fig_out = Path(out_dir) / f"figure_tradeoff_bigroi_{t_index_name}{SFX}.png"
+    fig_out = Path(out_dir) / "fig4_panels" / f"figure_tradeoff_bigroi_{t_index_name}{SFX}.png"   # Figure 4B
     plot_tradeoff_scatter(
         stats=stats,
         dat_agg=dat_agg,
@@ -383,7 +384,7 @@ def run_bigroi_tradeoff(
         markers=markers,
         out_png=str(fig_out),
         jitter=0.30,
-        panel_label="A",
+        panel_label=None,
         seed=seed
     )
 
@@ -692,14 +693,14 @@ def run_finegrained_surface(
                 kept_1idx[int(lid)] = bool(ok)
         outline_labels = np.where(kept_1idx[left_labels_array], left_labels_array, 0)
 
-    out_png = Path(out_dir) / f"figure_tradeoff_finegrained_LH_{t_index_name}{SFX}.png"
+    out_png = Path(out_dir) / "fig4_panels" / f"figure_tradeoff_finegrained_LH_{t_index_name}{SFX}.png"   # Figure 4A
     plot_left_hemisphere_surfplot(
         stat_map=lh_map,
         out_png=str(out_png),
         outline_labels=outline_labels,
         cmap="coolwarm",
         label="Tradeoff index",
-        panel="B"
+        panel=None
     )
 
     return t_index_name, tradeoff_by_label, keep_dict, names
@@ -937,6 +938,39 @@ def plot_scatter_and_null(x, y, null, obs, out_png, xlabel, ylabel, groups=None)
     plt.close(fig)
 
 
+def plot_pg_scatter(x, y, rho, p, n_sur, out_png, xlabel, ylabel, groups=None):
+    """Figure 4C: the scatter of plot_scatter_and_null without the null histogram; Spearman rho and the
+    BrainSMASH p (two-sided; p = 0 is reported as < 1 / n_sur) are written in the lower left."""
+    fig, ax = plt.subplots(figsize=(5.5, 5))
+    if groups is None:
+        ax.scatter(x, y, s=40, alpha=0.9, color="black")
+    else:
+        groups = np.asarray(groups)
+        for net in YEO7_NETWORKS:
+            m = groups == net
+            if m.any():
+                ax.scatter(x[m], y[m], s=40, alpha=0.9, color=YEO7_COLORS[net],
+                           edgecolor="black", linewidth=0.4, label=net)
+        ax.legend(fontsize=9, frameon=True, loc="upper right")
+    if x.size >= 2:
+        coef = np.polyfit(x, y, 1)
+        xfit = np.linspace(x.min(), x.max(), 100)
+        ax.plot(xfit, np.polyval(coef, xfit), linestyle="--", linewidth=2, color="black")
+    p_txt = f"p < {1 / n_sur:g}" if p == 0 else f"p = {p:.3f}"
+    ax.text(0.03, 0.03, f"Spearman ρ = {rho:.2f}\nBrainSMASH {p_txt}", transform=ax.transAxes,
+            ha="left", va="bottom", fontsize=12,
+            bbox=dict(facecolor="white", edgecolor="none", alpha=0.9))
+    ax.set_xlabel(xlabel, fontsize=15)
+    ax.set_ylabel(ylabel, fontsize=15)
+    ax.tick_params(labelsize=12)
+    ax.grid(alpha=0.3)
+    out_png = Path(out_png)
+    ensure_dir(out_png.parent)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300)
+    plt.close(fig)
+
+
 def run_pg_brainsmash_surface_geodesic_parcel(
     tradeoff_by_label,
     keep_dict,
@@ -967,7 +1001,8 @@ def run_pg_brainsmash_surface_geodesic_parcel(
     gen = Base(x=trade_all, D=D, seed=seed)
     surrogates = gen(n=n_sur)
 
-    for grad_index in [1, 2]:
+    pg1 = None   # (rho, BrainSMASH p, scatter PNG) of PG1, for Figure 4C
+    for grad_index in [1]:   # PG2: [1, 2]
         pg_mean = compute_pg_mean_fslr32k(grad_index, lh_labels, rh_labels)
 
         idx = alive_mask & np.isfinite(pg_mean)
@@ -991,7 +1026,9 @@ def run_pg_brainsmash_surface_geodesic_parcel(
         print(f"Spearman ρ = {spear_r:.3f} p = {spear_p:.3e}")
         print(f"BrainSMASH p (two-sided, Spearman) = {p_rho:.3f}")
 
-        out_png = Path(out_dir) / f"figure_PG{grad_index}_brainsmash_surface_{mode}_parcellated_{t_index_name}{SFX}.png"
+        panel_dir = Path(out_dir) / "fig4_panels"
+        ensure_dir(panel_dir)
+        out_png = panel_dir / f"figure_PG{grad_index}_brainsmash_surface_{mode}_parcellated_{t_index_name}{SFX}.png"
         plot_scatter_and_null(
             x=x,
             y=y,
@@ -1002,6 +1039,47 @@ def run_pg_brainsmash_surface_geodesic_parcel(
             ylabel="Tradeoff index",
             groups=networks[idx],
         )
+        # Figure 4C: scatter only, rho and BrainSMASH p in the panel
+        scatter_png = panel_dir / f"figure_PG{grad_index}_scatter_{t_index_name}{SFX}.png"
+        plot_pg_scatter(x, y, rho_obs, p_rho, n_sur, scatter_png,
+                        xlabel=f"PG{grad_index} score", ylabel="Tradeoff index", groups=networks[idx])
+        if grad_index == 1:
+            pg1 = (rho_obs, p_rho, scatter_png)
+
+    return pg1
+
+
+# =============================================================================
+# Figure 4: A = surface map, B = 22-region tradeoff, C = PG1 scatter
+# =============================================================================
+def compose_figure4(surface_png, bars_png, scatter_png, out_png, a_scale=0.75, gap=60, dpi=300):
+    """Assemble the three panel PNGs (fig4_panels/) into Figure 4: A on top (a_scale of the full width,
+    centred), B and C below (widths 6 : 4, bottom-aligned); panel letters added here.
+    Widths in pixels follow the surface PNG; images are rescaled, not redrawn."""
+    surf, bars, sc = (plt.imread(str(f)) for f in (surface_png, bars_png, scatter_png))
+    W = surf.shape[1]
+    w_a = int(a_scale * W)
+    h_a = int(surf.shape[0] * w_a / W)
+    w_b = int(0.6 * (W - gap)); w_c = W - gap - w_b
+    h_b = int(bars.shape[0] * w_b / bars.shape[1]); h_c = int(sc.shape[0] * w_c / sc.shape[1])
+    h_bot = max(h_b, h_c)
+    H = h_a + gap + h_bot
+    fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi)
+
+    def place(img, x, y, w, h):   # pixel box, y from the top
+        ax = fig.add_axes([x / W, 1 - (y + h) / H, w / W, h / H])
+        ax.imshow(img, interpolation="lanczos")
+        ax.set_axis_off()
+
+    place(surf, (W - w_a) // 2, 0, w_a, h_a)
+    place(bars, 0, h_a + gap + (h_bot - h_b), w_b, h_b)
+    place(sc, w_b + gap, h_a + gap + (h_bot - h_c), w_c, h_c)
+    for lab, x, y in (("A", 10, 10), ("B", 10, h_a + gap), ("C", w_b + gap, h_a + gap)):
+        fig.text(x / W, 1 - y / H, lab, fontsize=16, va="top", ha="left")
+    out_png = Path(out_png)
+    ensure_dir(out_png.parent)
+    fig.savefig(out_png, dpi=dpi)
+    plt.close(fig)
 
 
 # =============================================================================
@@ -1033,7 +1111,7 @@ def main():
                  'PostCing', 'ACC/MPFC', 'OFC/Polar',
                  'InfFront', 'DLPFC']
 
-    index = int(input("tradeoff index? simple: 1; probit: 2; diff2 (XOR2 - CCGP2, run-wise only): 3\n> ").strip())
+    index = int(input("tradeoff index? simple: 1; diff2 (XOR2 - CCGP2, run-wise only): 3\n> ").strip())
 
     # Input: 0 = 10-sample betas (decoding_summary/, condition_decoding.py)
     #        1 = run-wise betas  (decoding_summary_runwise/, condition_decoding_runwise.py);
@@ -1103,7 +1181,7 @@ def main():
     )
 
     # 3) Parcel-wise BrainSMASH + PG
-    run_pg_brainsmash_surface_geodesic_parcel(
+    pg1 = run_pg_brainsmash_surface_geodesic_parcel(
         tradeoff_by_label=tradeoff_by_label,
         keep_dict=keep_dict,
         t_index_name=t_small,
@@ -1113,6 +1191,20 @@ def main():
         euclid=False,
         force_recompute_dist=False
     )
+
+    # 4) Figure 4 from the panel PNGs (fig4_panels/)
+    panel_dir = Path(out_dir) / "fig4_panels"
+    if pg1 is None:
+        print("\n[Figure 4] skipped: no PG1 scatter (too few parcels)")
+    else:
+        fig4 = Path(out_dir) / f"figure4_{t_small}{SFX}.png"
+        compose_figure4(
+            surface_png=panel_dir / f"figure_tradeoff_finegrained_LH_{t_small}{SFX}.png",
+            bars_png=panel_dir / f"figure_tradeoff_bigroi_{t_big}{SFX}.png",
+            scatter_png=pg1[2],
+            out_png=fig4,
+        )
+        print(f"\n[Figure 4] {fig4}")
 
     print(f"\nDone. BigROI={t_big}, FineROI={t_small}")
 

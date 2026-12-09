@@ -3,13 +3,16 @@ ROI-wise decoding & CCGP with permutation nulls (surface beta).
 
 - Load GLMsingle betas per session (npz), average over 10 samples per rep
 - Optionally exclude specific poor runs
-- ROI loop (parallel, demo=0):
-    - ROI mask from HCP-MMP1 annot (or Glasser_mask_new.json)
-    - Standardize within each run across 4 conditions
+- ROI loop (parallel, demo=0; run with OMP_NUM_THREADS=1):
+    - ROI mask from HCP-MMP1 annot (or Glasser_mask_new.json); each task gets only its ROI's columns
+    - Standardize within each run: one mean and SD over the run's trials (4 conditions) and the ROI's vertices
     - GroupKFold by run
-    - Train/test with PCA(train only) + LogisticRegression
-    - Permutation nulls (within-run shuffling)
-    - Save summary CSV
+    - Train/test with PCA(train only) + L2 LogisticRegression (C = 1), one fit per label column
+      (true labels and all permutations); GPU = 1 fits all columns at once with Apple MLX
+      (Newton-CG, fit_logistic_gpu; MLX is in ~/miniconda3 base, not in environment.yml)
+    - Permutation nulls (within-run shuffling), all drawn before any fit; seeds fixed per ROI (1000 * subID + ROI index)
+    - XOR2 / CCGP2 nulls (labels shuffled in one phase only), as in condition_decoding_runwise.py
+    - Save summary CSV (columns as condition_decoding_runwise.py)
 
 DEMO special mode (demo=1):
 - Fixed params: subID=2, exclude=0, atlas=2
@@ -33,6 +36,7 @@ NOTE (spawn-safe on macOS):
 # Imports (top-level; safe)
 # =========================
 import json
+import warnings
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
@@ -41,10 +45,8 @@ import numpy as np
 import pandas as pd
 import nibabel as nib
 
-from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
 from sklearn.model_selection import GroupKFold
 
 
@@ -133,6 +135,92 @@ def permute_within_run_split13_24(condition_list, run_list, n_perm):
     return out
 
 
+def permute_within_run_subset(condition_list, run_list, n_perm, subset):
+    """Within each run, permute labels only among rows whose condition is in <subset>;
+    all other labels are kept."""
+    out = np.empty((n_perm, len(condition_list)), dtype=condition_list.dtype)
+    runs = np.unique(run_list)
+    for p in range(n_perm):
+        shuf = condition_list.copy()
+        for r in runs:
+            idx_run = np.where(run_list == r)[0]
+            idx = idx_run[np.isin(condition_list[idx_run], subset)]
+            shuf[idx] = np.random.permutation(condition_list[idx])
+        out[p] = shuf
+    return out
+
+
+# =========================
+# Classifier: one L2 logistic regression per label column
+# (same as subcategory_decoding_LSA.py)
+# =========================
+def fit_logistic_gpu(X, Y, n_newton=40, n_cg=60, tol=1e-2):
+    """L2 logistic regression (C = 1, intercept penalized as in liblinear) for all label columns at once,
+    by Newton-CG on the GPU (Apple MLX; imported only here).
+
+    X: (trials, features); Y: (trials, columns), classes 0/1.
+    Returns W: (features + 1, columns), last row = intercept. Warns if the largest |gradient| stays above tol.
+    """
+    import mlx.core as mx
+    X = mx.array(np.hstack([X, np.ones((len(X), 1))]).astype(np.float32))
+    S = mx.array((2 * Y - 1).astype(np.float32))                   # classes as -1/+1
+    W = mx.zeros((X.shape[1], S.shape[1]), dtype=mx.float32)
+    zero = mx.zeros_like(S)
+    loss = lambda W, SZ: 0.5 * mx.sum(W * W, axis=0) + mx.sum(mx.logaddexp(zero, -SZ), axis=0)
+    SZ = S * (X @ W)
+    f = loss(W, SZ)
+    for _ in range(n_newton):
+        p = mx.sigmoid(SZ)
+        G = W - X.T @ (S * (1 - p))                                 # gradient
+        max_grad = float(mx.max(mx.abs(G)))
+        if max_grad < tol:
+            break
+        D = p * (1 - p)
+        # Newton direction: solve (I + X' D X) step = G by conjugate gradient, all columns at once
+        step = mx.zeros_like(G); R = G; Q = R; rs = mx.sum(R * R, axis=0); rs0 = rs
+        for k in range(n_cg):
+            H = Q + X.T @ (D * (X @ Q))
+            a = rs / (mx.sum(Q * H, axis=0) + 1e-20)
+            step = step + a * Q; R = R - a * H
+            rs_new = mx.sum(R * R, axis=0); Q = R + (rs_new / (rs + 1e-20)) * Q; rs = rs_new
+            if k % 3 == 2 and float(mx.max(rs / (rs0 + 1e-20))) < 1e-4:
+                break
+        # Backtracking line search, per column (Armijo)
+        dSZ = S * (X @ step); slope = mx.sum(G * step, axis=0); t = mx.ones_like(f)
+        for _ in range(12):
+            f_new = loss(W - t * step, SZ - t * dSZ)
+            bad = f_new > f - 1e-4 * t * slope + 1e-5 * mx.abs(f)
+            if not bool(mx.any(bad)):
+                break
+            t = mx.where(bad, t * 0.5, t)
+        W = W - t * step
+        SZ = S * (X @ W)
+        f = loss(W, SZ)
+        mx.eval(W, SZ, f)
+    if max_grad >= tol:
+        warnings.warn(f"fit_logistic_gpu: largest |gradient| {max_grad:.3g} >= {tol}")
+    return np.array(W)
+
+
+def fit_predict(X_train, Y_train, X_tests, use_gpu=0):
+    """Fit one L2 logistic regression (C = 1, liblinear) per label column and predict the test sets.
+
+    X_train: (trials, features), PCA scores; Y_train: (trials, columns), classes 0/1, one column
+    per label set (true labels and permutations); X_tests: list of (trials, features).
+    Returns a list of (trials, columns) predicted classes, one per test set.
+    use_gpu = 1: fit all columns at once with fit_logistic_gpu instead of liblinear.
+    """
+    if use_gpu == 1:
+        W = fit_logistic_gpu(X_train, Y_train)
+        return [(np.hstack([X, np.ones((len(X), 1))]) @ W >= 0).astype(int) for X in X_tests]
+    preds = [np.empty((len(X), Y_train.shape[1]), dtype=int) for X in X_tests]
+    for c in range(Y_train.shape[1]):
+        clf = LogisticRegression(solver="liblinear").fit(X_train, Y_train[:, c])
+        for pred, X in zip(preds, X_tests):
+            pred[:, c] = clf.predict(X)
+    return preds
+
+
 # =========================
 # Core decoding (single "unit": ROI or whole-brain)
 # =========================
@@ -144,12 +232,17 @@ def run_decoding_unit(
     n_reps: int,
     nFolds: int,
     decodingPCA_n_components,
-    n_permutations: int
+    n_permutations: int,
+    use_gpu: int = 0
 ):
     """
     IMPORTANT:
     - This function standardizes X in-place.
       If you need to preserve original X, pass X.copy().
+    - All permutations are drawn before any fit: liblinear draws a seed from the global NumPy RNG
+      at every fit, so drawing them in between would make them depend on the number of fits.
+    - Each classifier is fitted once for the true labels and all permutations (label matrix
+      [true | permutations], fit_predict); use_gpu = 1 fits them all at once on the GPU (Apple MLX).
     """
 
     # ---- standardize within each run across 4 conditions ----
@@ -160,289 +253,101 @@ def run_decoding_unit(
                 trial_idx = cond_idx * nRuns_total * n_reps + run_idx * n_reps + rep_idx
                 trial_indices.append(trial_idx)
         block = X[trial_indices]
-        X[trial_indices] = StandardScaler().fit_transform(block)
+        X[trial_indices] = (block - block.mean()) / block.std()   # one mean and SD per run (all trials and vertices)
 
     cv = GroupKFold(n_splits=nFolds)
+    N = n_permutations
 
-    mask_FP = condition_list == 1
-    mask_SP = condition_list == 2
-    mask_FWM = condition_list == 3
-    mask_SWM = condition_list == 4
+    # ---- permutations (all drawn here, see docstring) ----
+    all_shuf_4 = permute_within_run_all4(condition_list, run_list, N)            # blocks 1
+    all_shuf_12_34 = permute_within_run_split12_34(condition_list, run_list, N)  # block 2
+    all_shuf_13_24 = permute_within_run_split13_24(condition_list, run_list, N)  # block 3
+    shuf_P = permute_within_run_subset(condition_list, run_list, N, [1, 2])      # block 4: P shuffled only
+    shuf_WM = permute_within_run_subset(condition_list, run_list, N, [3, 4])     # block 4: WM shuffled only
 
-    accuraciesFeature = []
-    nullFeature = np.zeros((n_permutations, nFolds), dtype=np.float32)
+    def labels(shuf, rows):
+        """(rows, 1 + N) condition labels: column 0 true, columns 1..N permutations."""
+        return np.column_stack([condition_list[rows], shuf[:, rows].T])
 
-    accuraciesTask = []
-    nullTask = np.zeros((n_permutations, nFolds), dtype=np.float32)
+    def acc(pred, y):
+        """Accuracy per label column."""
+        return (pred == y).mean(axis=0)
 
-    accuraciesXOR = []
-    nullXOR = np.zeros((n_permutations, nFolds), dtype=np.float32)
+    names = ["Feature", "Task", "XOR", "PtoWM", "WMtoP", "FtoS", "StoF",
+             "FeatureInP", "FeatureInWM", "TaskInF", "TaskInS",
+             "XOR_Pshuf", "XOR_WMshuf", "PtoWM_Pshuf", "WMtoP_Pshuf", "PtoWM_WMshuf", "WMtoP_WMshuf"]
+    accs = {k: [] for k in names}                                                 # true labels, per fold
+    nulls = {k: np.zeros((N, nFolds), dtype=np.float32) for k in names}           # permutations x fold
 
-    accuraciesPtoWM = []
-    nullPtoWM = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesWMtoP = []
-    nullWMtoP = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesFtoS = []
-    nullFtoS = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesStoF = []
-    nullStoF = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesFeatureInP = []
-    nullFeatureInP = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesFeatureInWM = []
-    nullFeatureInWM = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesTaskInF = []
-    nullTaskInF = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    accuraciesTaskInS = []
-    nullTaskInS = np.zeros((n_permutations, nFolds), dtype=np.float32)
-
-    # ==========
-    # Block 1
-    # ==========
-    all_shuf_4 = permute_within_run_all4(condition_list, run_list, n_permutations)
+    def store(name, fold_idx, a):
+        accs[name].append(a[0])
+        nulls[name][:, fold_idx] = a[1:]
 
     for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, condition_list, groups=run_list)):
-        X_train = X[train_idx]
-        y_train = condition_list[train_idx]
-        X_test = X[test_idx]
-        y_test = condition_list[test_idx]
-
+        # ==========
+        # Block 1: Feature, Task, XOR (all 4 conditions)
+        # ==========
         pca = PCA(n_components=decodingPCA_n_components)
-        X_train_pca = pca.fit_transform(X_train)
-        X_test_pca = pca.transform(X_test)
+        X_train_pca = pca.fit_transform(X[train_idx])
+        X_test_pca = pca.transform(X[test_idx])
+        Y_tr, Y_te = labels(all_shuf_4, train_idx), labels(all_shuf_4, test_idx)
+        for name, pos in (("Feature", [2, 4]), ("Task", [3, 4]), ("XOR", [2, 3])):
+            (pred,) = fit_predict(X_train_pca, np.isin(Y_tr, pos).astype(int), [X_test_pca], use_gpu)
+            store(name, fold_idx, acc(pred, np.isin(Y_te, pos).astype(int)))
 
-        # Feature: F vs S
-        y_train_bin = np.isin(y_train, [2, 4]).astype(int)
-        y_test_bin = np.isin(y_test, [2, 4]).astype(int)
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, y_train_bin)
-        accuraciesFeature.append(accuracy_score(y_test_bin, clf.predict(X_test_pca)))
+        pca_scores = {}
+        # ==========
+        # Blocks 2 and 3: within one half, and cross-generalization to the other half.
+        # The cross (CCGP) null uses the same classifier as the within null, so each is fitted once.
+        # (train conditions, positive class, test conditions of the other half, its positive class)
+        # ==========
+        for shuf, within, cross, train_conds, pos, other_conds, other_pos in (
+            (all_shuf_12_34, "FeatureInP", "PtoWM", [1, 2], 2, [3, 4], 4),
+            (all_shuf_12_34, "FeatureInWM", "WMtoP", [3, 4], 4, [1, 2], 2),
+            (all_shuf_13_24, "TaskInF", "FtoS", [1, 3], 3, [2, 4], 4),
+            (all_shuf_13_24, "TaskInS", "StoF", [2, 4], 4, [1, 3], 3),
+        ):
+            tr = train_idx[np.isin(condition_list[train_idx], train_conds)]
+            te = test_idx[np.isin(condition_list[test_idx], train_conds)]
+            te_other = test_idx[np.isin(condition_list[test_idx], other_conds)]
+            pca = PCA(n_components=decodingPCA_n_components)
+            X_tr = pca.fit_transform(X[tr])
+            X_te_other = pca.transform(X[te_other])
+            pca_scores[within] = (X_tr, X_te_other)          # reused by CCGP2 (block 4)
+            pred, pred_other = fit_predict(X_tr, (labels(shuf, tr) == pos).astype(int),
+                                           [pca.transform(X[te]), X_te_other], use_gpu)
+            store(within, fold_idx, acc(pred, (labels(shuf, te) == pos).astype(int)))
+            store(cross, fold_idx, acc(pred_other, (labels(shuf, te_other) == other_pos).astype(int)))
 
-        # Task: P vs WM
-        y_train_bin = np.isin(y_train, [3, 4]).astype(int)
-        y_test_bin = np.isin(y_test, [3, 4]).astype(int)
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, y_train_bin)
-        accuraciesTask.append(accuracy_score(y_test_bin, clf.predict(X_test_pca)))
+        # ==========
+        # Block 4: nulls that shuffle one phase only (XOR2, CCGP2)
+        # ==========
+        # XOR2: rows and PCA as in block 1
+        for shuf, name in ((shuf_P, "XOR_Pshuf"), (shuf_WM, "XOR_WMshuf")):
+            (pred,) = fit_predict(X_train_pca, np.isin(labels(shuf, train_idx), [2, 3]).astype(int),
+                                  [X_test_pca], use_gpu)
+            store(name, fold_idx, acc(pred, np.isin(labels(shuf, test_idx), [2, 3]).astype(int)))
 
-        # XOR: (FP+SWM) vs (SP+FWM)
-        y_train_bin = np.isin(y_train, [2, 3]).astype(int)
-        y_test_bin = np.isin(y_test, [2, 3]).astype(int)
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, y_train_bin)
-        accuraciesXOR.append(accuracy_score(y_test_bin, clf.predict(X_test_pca)))
+        # CCGP2 (feature): rows and PCA of block 2 (reused). A classifier trained on the unshuffled phase
+        # equals the true-label one, so only the shuffled phase's classifier is fitted; the other
+        # direction reuses the true classifier's predictions (column 0) against the shuffled test labels.
+        tr_P = train_idx[np.isin(condition_list[train_idx], [1, 2])]
+        tr_WM = train_idx[np.isin(condition_list[train_idx], [3, 4])]
+        te_P = test_idx[np.isin(condition_list[test_idx], [1, 2])]
+        te_WM = test_idx[np.isin(condition_list[test_idx], [3, 4])]
+        X_trP, X_teWM_P = pca_scores["FeatureInP"]
+        X_trWM, X_teP_WM = pca_scores["FeatureInWM"]
 
-        # nulls
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_4[perm, train_idx]
-            y_test_shuf = all_shuf_4[perm, test_idx]
-
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, np.isin(y_train_shuf, [2, 4]).astype(int))
-            nullFeature[perm, fold_idx] = accuracy_score(
-                np.isin(y_test_shuf, [2, 4]).astype(int),
-                clf_null.predict(X_test_pca),
-            )
-
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, np.isin(y_train_shuf, [3, 4]).astype(int))
-            nullTask[perm, fold_idx] = accuracy_score(
-                np.isin(y_test_shuf, [3, 4]).astype(int),
-                clf_null.predict(X_test_pca),
-            )
-
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, np.isin(y_train_shuf, [2, 3]).astype(int))
-            nullXOR[perm, fold_idx] = accuracy_score(
-                np.isin(y_test_shuf, [2, 3]).astype(int),
-                clf_null.predict(X_test_pca),
-            )
-
-    # ==========
-    # Block 2
-    # ==========
-    all_shuf_12_34 = permute_within_run_split12_34(condition_list, run_list, n_permutations)
-
-    for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, condition_list, groups=run_list)):
-        # Feature in P (FP vs SP)
-        train_mask = (mask_FP | mask_SP) & np.isin(np.arange(len(condition_list)), train_idx)
-        train_index = np.where(train_mask)[0]
-        X_train = X[train_index]
-        y_train = condition_list[train_index]
-
-        test_mask = (mask_FP | mask_SP) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index = np.where(test_mask)[0]
-        X_test = X[test_index]
-        y_test = condition_list[test_index]
-
-        pca = PCA(n_components=decodingPCA_n_components)
-        X_train_pca = pca.fit_transform(X_train)
-        X_test_pca = pca.transform(X_test)
-
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, (y_train == 2).astype(int))
-        accuraciesFeatureInP.append(accuracy_score((y_test == 2).astype(int), clf.predict(X_test_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_12_34[perm, train_index]
-            y_test_shuf = all_shuf_12_34[perm, test_index]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 2).astype(int))
-            nullFeatureInP[perm, fold_idx] = accuracy_score((y_test_shuf == 2).astype(int), clf_null.predict(X_test_pca))
-
-        # P->WM (test on FWM vs SWM)
-        test_mask = (mask_FWM | mask_SWM) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index_wm = np.where(test_mask)[0]
-        X_test_wm = X[test_index_wm]
-        y_test_wm = condition_list[test_index_wm]
-        X_test_wm_pca = pca.transform(X_test_wm)
-
-        accuraciesPtoWM.append(accuracy_score((y_test_wm == 4).astype(int), clf.predict(X_test_wm_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_12_34[perm, train_index]
-            y_test_shuf_wm = all_shuf_12_34[perm, test_index_wm]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 2).astype(int))
-            nullPtoWM[perm, fold_idx] = accuracy_score((y_test_shuf_wm == 4).astype(int), clf_null.predict(X_test_wm_pca))
-
-        # Feature in WM (FWM vs SWM)
-        train_mask = (mask_FWM | mask_SWM) & np.isin(np.arange(len(condition_list)), train_idx)
-        train_index = np.where(train_mask)[0]
-        X_train = X[train_index]
-        y_train = condition_list[train_index]
-
-        test_mask = (mask_FWM | mask_SWM) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index = np.where(test_mask)[0]
-        X_test = X[test_index]
-        y_test = condition_list[test_index]
-
-        pca = PCA(n_components=decodingPCA_n_components)
-        X_train_pca = pca.fit_transform(X_train)
-        X_test_pca = pca.transform(X_test)
-
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, (y_train == 4).astype(int))
-        accuraciesFeatureInWM.append(accuracy_score((y_test == 4).astype(int), clf.predict(X_test_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_12_34[perm, train_index]
-            y_test_shuf = all_shuf_12_34[perm, test_index]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 4).astype(int))
-            nullFeatureInWM[perm, fold_idx] = accuracy_score((y_test_shuf == 4).astype(int), clf_null.predict(X_test_pca))
-
-        # WM->P (test on FP vs SP)
-        test_mask = (mask_FP | mask_SP) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index_p = np.where(test_mask)[0]
-        X_test_p = X[test_index_p]
-        y_test_p = condition_list[test_index_p]
-        X_test_p_pca = pca.transform(X_test_p)
-
-        accuraciesWMtoP.append(accuracy_score((y_test_p == 2).astype(int), clf.predict(X_test_p_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_12_34[perm, train_index]
-            y_test_shuf_p = all_shuf_12_34[perm, test_index_p]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 4).astype(int))
-            nullWMtoP[perm, fold_idx] = accuracy_score((y_test_shuf_p == 2).astype(int), clf_null.predict(X_test_p_pca))
-
-    # ==========
-    # Block 3
-    # ==========
-    all_shuf_13_24 = permute_within_run_split13_24(condition_list, run_list, n_permutations)
-
-    for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, condition_list, groups=run_list)):
-        # Task in F (FP vs FWM)
-        train_mask = (mask_FP | mask_FWM) & np.isin(np.arange(len(condition_list)), train_idx)
-        train_index = np.where(train_mask)[0]
-        X_train = X[train_index]
-        y_train = condition_list[train_index]
-
-        test_mask = (mask_FP | mask_FWM) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index = np.where(test_mask)[0]
-        X_test = X[test_index]
-        y_test = condition_list[test_index]
-
-        pca = PCA(n_components=decodingPCA_n_components)
-        X_train_pca = pca.fit_transform(X_train)
-        X_test_pca = pca.transform(X_test)
-
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, (y_train == 3).astype(int))
-        accuraciesTaskInF.append(accuracy_score((y_test == 3).astype(int), clf.predict(X_test_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_13_24[perm, train_index]
-            y_test_shuf = all_shuf_13_24[perm, test_index]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 3).astype(int))
-            nullTaskInF[perm, fold_idx] = accuracy_score((y_test_shuf == 3).astype(int), clf_null.predict(X_test_pca))
-
-        # F->S (test on SP vs SWM)
-        test_mask = (mask_SP | mask_SWM) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index_s = np.where(test_mask)[0]
-        X_test_s = X[test_index_s]
-        y_test_s = condition_list[test_index_s]
-        X_test_s_pca = pca.transform(X_test_s)
-
-        accuraciesFtoS.append(accuracy_score((y_test_s == 4).astype(int), clf.predict(X_test_s_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_13_24[perm, train_index]
-            y_test_shuf_s = all_shuf_13_24[perm, test_index_s]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 3).astype(int))
-            nullFtoS[perm, fold_idx] = accuracy_score((y_test_shuf_s == 4).astype(int), clf_null.predict(X_test_s_pca))
-
-        # Task in S (SP vs SWM)
-        train_mask = (mask_SP | mask_SWM) & np.isin(np.arange(len(condition_list)), train_idx)
-        train_index = np.where(train_mask)[0]
-        X_train = X[train_index]
-        y_train = condition_list[train_index]
-
-        test_mask = (mask_SP | mask_SWM) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index = np.where(test_mask)[0]
-        X_test = X[test_index]
-        y_test = condition_list[test_index]
-
-        pca = PCA(n_components=decodingPCA_n_components)
-        X_train_pca = pca.fit_transform(X_train)
-        X_test_pca = pca.transform(X_test)
-
-        clf = LogisticRegression(solver="liblinear")
-        clf.fit(X_train_pca, (y_train == 4).astype(int))
-        accuraciesTaskInS.append(accuracy_score((y_test == 4).astype(int), clf.predict(X_test_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_13_24[perm, train_index]
-            y_test_shuf = all_shuf_13_24[perm, test_index]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 4).astype(int))
-            nullTaskInS[perm, fold_idx] = accuracy_score((y_test_shuf == 4).astype(int), clf_null.predict(X_test_pca))
-
-        # S->F (test on FP vs FWM)
-        test_mask = (mask_FP | mask_FWM) & np.isin(np.arange(len(condition_list)), test_idx)
-        test_index_f = np.where(test_mask)[0]
-        X_test_f = X[test_index_f]
-        y_test_f = condition_list[test_index_f]
-        X_test_f_pca = pca.transform(X_test_f)
-
-        accuraciesStoF.append(accuracy_score((y_test_f == 3).astype(int), clf.predict(X_test_f_pca)))
-
-        for perm in range(n_permutations):
-            y_train_shuf = all_shuf_13_24[perm, train_index]
-            y_test_shuf_f = all_shuf_13_24[perm, test_index_f]
-            clf_null = LogisticRegression(solver="liblinear")
-            clf_null.fit(X_train_pca, (y_train_shuf == 4).astype(int))
-            nullStoF[perm, fold_idx] = accuracy_score((y_test_shuf_f == 3).astype(int), clf_null.predict(X_test_f_pca))
+        # P shuffled: P -> WM fitted on shuffled P labels; WM -> P = true WM classifier
+        (pred,) = fit_predict(X_trP, (labels(shuf_P, tr_P) == 2).astype(int), [X_teWM_P], use_gpu)
+        store("PtoWM_Pshuf", fold_idx, acc(pred, (labels(shuf_P, te_WM) == 4).astype(int)))
+        (pred,) = fit_predict(X_trWM, (condition_list[tr_WM] == 4).astype(int)[:, None], [X_teP_WM], use_gpu)
+        store("WMtoP_Pshuf", fold_idx, acc(pred, (labels(shuf_P, te_P) == 2).astype(int)))
+        # WM shuffled: WM -> P fitted on shuffled WM labels; P -> WM = true P classifier
+        (pred,) = fit_predict(X_trWM, (labels(shuf_WM, tr_WM) == 4).astype(int), [X_teP_WM], use_gpu)
+        store("WMtoP_WMshuf", fold_idx, acc(pred, (labels(shuf_WM, te_P) == 2).astype(int)))
+        (pred,) = fit_predict(X_trP, (condition_list[tr_P] == 2).astype(int)[:, None], [X_teWM_P], use_gpu)
+        store("PtoWM_WMshuf", fold_idx, acc(pred, (labels(shuf_WM, te_WM) == 4).astype(int)))
 
     # =========================
     # Summaries
@@ -456,42 +361,44 @@ def run_decoding_unit(
         z = (mean_acc - mu) / sd if sd > 0 else np.nan
         return mean_acc, p, z, mean_null_per_perm
 
-    mean_acc_feature, feature_p, feature_z, mean_nullFeature = summary_stats(accuraciesFeature, nullFeature)
-    mean_acc_featureP, featureP_p, featureP_z, mean_nullFeatureInP = summary_stats(accuraciesFeatureInP, nullFeatureInP)
-    mean_acc_featureWM, featureWM_p, featureWM_z, mean_nullFeatureInWM = summary_stats(accuraciesFeatureInWM, nullFeatureInWM)
-    mean_acc_task, task_p, task_z, mean_nullTask = summary_stats(accuraciesTask, nullTask)
-    mean_acc_taskF, taskF_p, taskF_z, mean_nullTaskInF = summary_stats(accuraciesTaskInF, nullTaskInF)
-    mean_acc_taskS, taskS_p, taskS_z, mean_nullTaskInS = summary_stats(accuraciesTaskInS, nullTaskInS)
-    mean_acc_XOR, XOR_p, XOR_z, mean_nullXOR = summary_stats(accuraciesXOR, nullXOR)
-    mean_acc_PtoWM, PtoWM_p, PtoWM_z, mean_nullPtoWM = summary_stats(accuraciesPtoWM, nullPtoWM)
-    mean_acc_WMtoP, WMtoP_p, WMtoP_z, mean_nullWMtoP = summary_stats(accuraciesWMtoP, nullWMtoP)
-    mean_acc_FtoS, FtoS_p, FtoS_z, mean_nullFtoS = summary_stats(accuraciesFtoS, nullFtoS)
-    mean_acc_StoF, StoF_p, StoF_z, mean_nullStoF = summary_stats(accuraciesStoF, nullStoF)
+    def against(obs, null):
+        """p, z of obs against a null distribution (one value per permutation)."""
+        p = float(np.mean(null >= obs))
+        mu, sd = float(np.mean(null)), float(np.std(null))
+        return p, (obs - mu) / sd if sd > 0 else np.nan
 
-    CCGP_Feature = (mean_acc_PtoWM + mean_acc_WMtoP) / 2
-    CCGP_Feature_null = (mean_nullPtoWM + mean_nullWMtoP) / 2
-    CCGP_Feature_p = float(np.mean(CCGP_Feature_null >= CCGP_Feature))
-    mu = float(np.mean(CCGP_Feature_null))
-    sd = float(np.std(CCGP_Feature_null))
-    CCGP_Feature_z = (CCGP_Feature - mu) / sd if sd > 0 else np.nan
+    S = {k: summary_stats(accs[k], nulls[k]) for k in names[:11]}
+    m = {k: np.mean(nulls[k], axis=1) for k in names}          # null mean over folds, per permutation
 
-    CCGP_Task = (mean_acc_FtoS + mean_acc_StoF) / 2
-    CCGP_Task_null = (mean_nullFtoS + mean_nullStoF) / 2
-    CCGP_Task_p = float(np.mean(CCGP_Task_null >= CCGP_Task))
-    mu = float(np.mean(CCGP_Task_null))
-    sd = float(np.std(CCGP_Task_null))
-    CCGP_Task_z = (CCGP_Task - mu) / sd if sd > 0 else np.nan
+    CCGP_Feature = (S["PtoWM"][0] + S["WMtoP"][0]) / 2
+    CCGP_Feature_null = (S["PtoWM"][3] + S["WMtoP"][3]) / 2
+    CCGP_Feature_p, CCGP_Feature_z = against(CCGP_Feature, CCGP_Feature_null)
+
+    CCGP_Task = (S["FtoS"][0] + S["StoF"][0]) / 2
+    CCGP_Task_null = (S["FtoS"][3] + S["StoF"][3]) / 2
+    CCGP_Task_p, CCGP_Task_z = against(CCGP_Task, CCGP_Task_null)
+
+    # XOR2: XOR accuracy against the average of the two one-phase nulls (per permutation)
+    XOR2_null = (m["XOR_Pshuf"] + m["XOR_WMshuf"]) / 2
+    XOR2_p, XOR2_z = against(S["XOR"][0], XOR2_null)
+
+    # CCGP2 (feature): per direction, average the two one-phase nulls; then average directions
+    CCGP2_PtoWM = (m["PtoWM_Pshuf"] + m["PtoWM_WMshuf"]) / 2
+    CCGP2_WMtoP = (m["WMtoP_Pshuf"] + m["WMtoP_WMshuf"]) / 2
+    CCGP2_p, CCGP2_z = against(CCGP_Feature, (CCGP2_PtoWM + CCGP2_WMtoP) / 2)
 
     return (
-        mean_acc_feature, feature_p, feature_z,
-        mean_acc_featureP, featureP_p, featureP_z,
-        mean_acc_featureWM, featureWM_p, featureWM_z,
-        mean_acc_task, task_p, task_z,
-        mean_acc_taskF, taskF_p, taskF_z,
-        mean_acc_taskS, taskS_p, taskS_z,
-        mean_acc_XOR, XOR_p, XOR_z,
+        *S["Feature"][:3], *S["FeatureInP"][:3], *S["FeatureInWM"][:3],
+        *S["Task"][:3], *S["TaskInF"][:3], *S["TaskInS"][:3],
+        *S["XOR"][:3],
         CCGP_Feature, CCGP_Feature_p, CCGP_Feature_z,
-        CCGP_Task, CCGP_Task_p, CCGP_Task_z
+        CCGP_Task, CCGP_Task_p, CCGP_Task_z,
+        XOR2_p, XOR2_z, float(np.mean(m["XOR_Pshuf"])), float(np.mean(m["XOR_WMshuf"])),
+        CCGP2_p, CCGP2_z, float(np.mean(CCGP2_PtoWM)), float(np.mean(CCGP2_WMtoP)),
+        # mean of the ordinary (all-label) permutation nulls
+        float(np.mean(S["Feature"][3])), float(np.mean(S["FeatureInP"][3])), float(np.mean(S["FeatureInWM"][3])),
+        float(np.mean(S["Task"][3])), float(np.mean(S["TaskInF"][3])), float(np.mean(S["TaskInS"][3])),
+        float(np.mean(S["XOR"][3])), float(np.mean(CCGP_Feature_null)), float(np.mean(CCGP_Task_null))
     )
 
 
@@ -500,19 +407,14 @@ def run_decoding_unit(
 # =========================
 def process_roi(args):
     (
-        mask_index, mask_name, mask_id,
-        left_labels_array, right_labels_array,
-        beta_array, condition_list, run_list,
+        mask_name, X,
+        condition_list, run_list,
         nRuns_total, n_reps, nFolds,
-        decodingPCA_n_components, n_permutations
+        decodingPCA_n_components, n_permutations, seed, use_gpu
     ) = args
 
-    # ROI mask (your original order: [R, L])
-    roi_indiceL = np.isin(left_labels_array, mask_id)
-    roi_indiceR = np.isin(right_labels_array, mask_id)
-    roi_indice = np.concatenate([roi_indiceR, roi_indiceL])
-
-    X = beta_array[:, roi_indice].astype(np.float32)
+    # Seed in the worker itself (a seed set in main() does not reach spawned workers)
+    np.random.seed(seed)
 
     metrics = run_decoding_unit(
         X=X,
@@ -522,7 +424,8 @@ def process_roi(args):
         n_reps=n_reps,
         nFolds=nFolds,
         decodingPCA_n_components=decodingPCA_n_components,
-        n_permutations=n_permutations
+        n_permutations=n_permutations,
+        use_gpu=use_gpu
     )
 
     return (mask_name,) + metrics
@@ -537,9 +440,10 @@ def main():
     nRuns = 8
     nFolds = 8
     n_reps = 8
-    n_proc = 4
+    n_proc = 8   # run with OMP_NUM_THREADS=1
 
     demo = int(float(input("demo? 0:No 1:Yes ")))
+    use_gpu = int(input("GPU (Apple MLX)? 0:No 1:Yes [0] ") or 0)   # MLX: ~/miniconda3 base only
 
     # ---- DEMO special: force fixed params ----
     if demo == 1:
@@ -564,7 +468,7 @@ def main():
 
     decodingPCA_n_components = 0.95
 
-    np.random.seed(subID)
+    np.random.seed(subID)   # demo only; ROI workers are seeded with 1000 * subID + ROI index
 
     # permutations: demo only -> 10, else -> 1000
     n_permutations = 10 if demo == 1 else 1000
@@ -651,7 +555,8 @@ def main():
             n_reps=n_reps,
             nFolds=nFolds,
             decodingPCA_n_components=decodingPCA_n_components,
-            n_permutations=n_permutations
+            n_permutations=n_permutations,
+            use_gpu=use_gpu
         )
 
         # indices in return tuple
@@ -692,19 +597,23 @@ def main():
     else:
         raise ValueError("atlas must be 1 (small) or 2 (big)")
 
-    args_list = [
-        (
-            i, name, roi_id,
-            left_labels_array, right_labels_array,
-            beta_array, condition_list, run_list,
+    # Each task carries only its ROI's columns (betas are stacked [R, L]), not the whole beta array
+    args_list = []
+    for i, (name, roi_id) in enumerate(roi_items):
+        roi_indice = np.concatenate([np.isin(right_labels_array, roi_id), np.isin(left_labels_array, roi_id)])
+        args_list.append((
+            name, beta_array[:, roi_indice].astype(np.float32),
+            condition_list, run_list,
             nRuns_total, n_reps, nFolds,
-            decodingPCA_n_components, n_permutations
-        )
-        for i, (name, roi_id) in enumerate(roi_items)
-    ]
+            decodingPCA_n_components, n_permutations,
+            1000 * subID + i, use_gpu
+        ))
 
-    with ProcessPoolExecutor(max_workers=n_proc) as executor:
-        results = list(executor.map(process_roi, args_list))
+    if use_gpu == 1:   # one GPU: ROIs one by one in this process
+        results = [process_roi(a) for a in args_list]
+    else:
+        with ProcessPoolExecutor(max_workers=n_proc) as executor:
+            results = list(executor.map(process_roi, args_list))
 
     df_results = pd.DataFrame(results, columns=[
         "ROI",
@@ -716,7 +625,12 @@ def main():
         "Task_Decoding_Accuracy(S)", "Task_Decoding_pval(S)", "Task_Decoding_zval(S)",
         "XOR_Decoding_Accuracy", "XOR_Decoding_pval", "XOR_Decoding_zval",
         "CCGP_Feature_Decoding_Accuracy", "CCGP_Feature_Decoding_pval", "CCGP_Feature_Decoding_zval",
-        "CCGP_Task_Decoding_Accuracy", "CCGP_Task_Decoding_pval", "CCGP_Task_Decoding_zval"
+        "CCGP_Task_Decoding_Accuracy", "CCGP_Task_Decoding_pval", "CCGP_Task_Decoding_zval",
+        "XOR2_Decoding_pval", "XOR2_Decoding_zval", "XOR2_nullmeanPshuffle", "XOR2_nullmeanWMshuffle",
+        "CCGP2_Feature_Decoding_pval", "CCGP2_Feature_Decoding_zval", "CCGP2_nullmeanPtoWM", "CCGP2_nullmeanWMtoP",
+        "Feature_Decoding_nullmean", "Feature_Decoding_nullmean(P)", "Feature_Decoding_nullmean(WM)",
+        "Task_Decoding_nullmean", "Task_Decoding_nullmean(F)", "Task_Decoding_nullmean(S)",
+        "XOR_Decoding_nullmean", "CCGP_Feature_Decoding_nullmean", "CCGP_Task_Decoding_nullmean"
     ])
 
     out_csv = save_dir / f"summary_{out_tag}_{subID}.csv"
