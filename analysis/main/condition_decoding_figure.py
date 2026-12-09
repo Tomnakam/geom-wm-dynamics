@@ -548,16 +548,16 @@ if runwise == 1:
             ax.set_ylabel(ylabel, fontsize=18)
             ax.grid(True, linestyle="--", alpha=0.5)
             ax.margins(x=0.01)
-            handles, labels_ = ax.get_legend_handles_labels()
-            if ax is axes[0]:
-                handles += [mlines.Line2D([], [], color="black", marker="o", linestyle="None", markersize=8),
-                            mlines.Line2D([], [], color="black", marker="o", linestyle="None", markersize=8,
-                                          markerfacecolor="none")]
-                labels_ += ["Significant", "Not significant"]
-            ax.legend(handles, labels_, loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=14)
+            box = dict(frameon=True, facecolor="white", edgecolor="none", framealpha=0.9, fontsize=14)
+            if not centered:      # bars fill the panel from the bottom: legend outside on the right
+                ax.legend(loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=14)
+            elif ax is axes[0]:   # top panel: two rows in the empty space below 0 on the left
+                ax.legend(loc="lower left", **box)
+            else:                 # bottom panel: one row at the top left (the lower left holds CCGP markers)
+                ax.legend(loc="upper left", ncol=2, **box)
         axes[1].set_xticks(x)
         axes[1].set_xticklabels(roi_names, rotation=45, ha="right", fontsize=15)
-        fig.subplots_adjust(left=0.06, right=0.86, **adjust)
+        fig.subplots_adjust(left=0.06, right=0.98 if centered else 0.86, **adjust)
         fig.savefig(outfile, dpi=300)
         plt.close(fig)
 
