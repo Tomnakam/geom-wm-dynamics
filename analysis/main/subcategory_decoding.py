@@ -84,7 +84,7 @@ beta_SWM_concat = np.concatenate(all_beta_SWM, axis=1)
 # =========================
 # Load behavior & exclude runs (rows)
 # =========================
-df = pd.read_csv(f'behav_rawdata/rawdata_PRMdecoding_exp1_{subID}.csv')
+df = pd.read_csv(f'../../experiment/rawdata/sub{subID}/rawdata_PRMdecoding_exp1_{subID}.csv')  # as in subcategory_decoding_LSA.py
 
 if exclude == 1:
     excluded_rows = []
