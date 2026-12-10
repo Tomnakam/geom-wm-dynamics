@@ -478,7 +478,8 @@ plt.savefig(outdir / f"figure_decoding_main{SFX}.png", dpi=300, bbox_inches="tig
 plt.close(fig)
 
 # =========================
-# Figure B: two-row bar plot (run-wise input only; the 10-sample summaries have no XOR2 / CCGP2 nulls)
+# Figure B: two-row bar plot (needs the XOR2 / CCGP2 columns, written by both condition_decoding.py and
+#   condition_decoding_runwise.py; older summaries without them are skipped)
 #   Top: Face vs Scene decoded within perception (P) and within maintenance (WM).
 #   Bottom: CCGP and XOR.
 #   Bars = mean over subjects; markers = subjects (filled = subject-level BH over ROIs, q < .05);
@@ -486,7 +487,8 @@ plt.close(fig)
 #   CCGP / XOR markers and stars use the CCGP2 / XOR2 tests in both versions (the null obtained by shuffling the
 #   labels of one phase only). Colours match Fig 4B (blue = CCGP, red = XOR).
 # =========================
-if runwise == 1:
+has_null2 = all("XOR2_Decoding_pval" in df.columns for df in dfs)
+if has_null2:
     def _col(name):   # subjects x ROI
         return np.array([pd.to_numeric(df[name], errors="coerce").to_numpy(float) for df in dfs])
 
@@ -565,10 +567,10 @@ if runwise == 1:
                  outdir / f"figure_decoding_main_no_ratio{SFX}.png")
 
 # =========================
-# Figure C: Figure B with each subject's null mean subtracted (run-wise input only)
+# Figure C: Figure B with each subject's null mean subtracted (needs the XOR2 / CCGP2 columns, as Figure B)
 #   Face vs Scene (P / WM): ordinary null of each; CCGP: CCGP2 null; XOR: XOR2 null.
 # =========================
-if runwise == 1:
+if has_null2:
     plot_two_row(True, (-0.15, 0.5), "Accuracy − null", 0.040,
                  outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png", ylim_bottom=(-0.15, 0.3))
 

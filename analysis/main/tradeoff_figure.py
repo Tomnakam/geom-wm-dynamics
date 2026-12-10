@@ -119,7 +119,7 @@ def tradeoff_simple(acc_xor, acc_ccgp, eps=EPS):
 
 
 def tradeoff_diff2(acc_ccgp, acc_xor, null_ccgp2, null_xor2):
-    """(XOR - XOR2 null) - (CCGP - CCGP2 null); needs the run-wise decoding output."""
+    """(XOR - XOR2 null) - (CCGP - CCGP2 null); needs the XOR2 / CCGP2 null columns of the decoding output."""
     return ((np.asarray(acc_xor, float) - np.asarray(null_xor2, float))
             - (np.asarray(acc_ccgp, float) - np.asarray(null_ccgp2, float)))
 
@@ -1111,7 +1111,7 @@ def main():
                  'PostCing', 'ACC/MPFC', 'OFC/Polar',
                  'InfFront', 'DLPFC']
 
-    index = int(input("tradeoff index? simple: 1; diff2 (XOR2 - CCGP2, run-wise only): 3\n> ").strip())
+    index = int(input("tradeoff index? simple: 1; diff2 (XOR2 - CCGP2): 3\n> ").strip())
 
     # Input: 0 = 10-sample betas (decoding_summary/, condition_decoding.py)
     #        1 = run-wise betas  (decoding_summary_runwise/, condition_decoding_runwise.py);
@@ -1120,8 +1120,8 @@ def main():
     runwise = int(float(input("decoding input? 0:10-sample 1:run-wise\n> ").strip()))
     summary_dir = "decoding_summary_runwise" if runwise == 1 else "decoding_summary"
     SFX = "_runwise" if runwise == 1 else ""
-    if index == 3 and runwise != 1:
-        raise ValueError("index 3 (diff2) needs the run-wise decoding output (XOR2 / CCGP2 null columns)")
+    if index == 3 and not pd.read_csv(subject_csv_path(summary_dir, "bigROI", IDS[0], EXCLUDE)).columns.str.startswith("XOR2_").any():
+        raise ValueError("index 3 (diff2) needs the XOR2 / CCGP2 null columns (condition_decoding.py or condition_decoding_runwise.py output)")
 
     # ROI mask: 1 = keep ROIs / parcels whose face-vs-scene decoding has q < Q_ALPHA_MASK in both P and WM
     # (default); 0 = keep all
