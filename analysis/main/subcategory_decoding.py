@@ -1,207 +1,163 @@
+"""
+Subcategory decoding with GLMsingle betas (10 one-second samples per phase, averaged as in
+condition_decoding.py), per ROI.
+Identical to subcategory_decoding_LSA.py except for the input betas and the output folder.
+
+For each content (scene; face optional) and binary axis (scene: naturalness, openness, 6 pairs of
+subcategories; face: race, sex, 6 pairs), on the trials cued to that content:
+- P / WM: decoding of the axis in perception / maintenance
+- CCGP: train in one phase, test in the other (P -> WM and WM -> P averaged)
+- XOR: {P class 0, WM class 1} vs {P class 1, WM class 0}
+- Standardize within run (mean and SD over the run's P and WM trials and the ROI's vertices)
+- GroupKFold by run, PCA (95 %) fitted on the training set, L2 logistic regression (liblinear, C = 1)
+- Permutation nulls within run in one phase only; XOR2 / CCGP2 nulls = mean of the P-shuffled
+  and the WM-shuffled nulls
+- Seeds fixed per ROI and content
+Output: decoding_summary_subcategory/summary_subcategory_{smallROI|bigROI}_{subID}[_exclude].csv,
+one row per ROI, content and axis.
+Run from analysis/main. use_gpu = 1 needs Apple MLX (not in environment.yml).
+"""
+import json
+import warnings
+from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+import pandas as pd
+import nibabel as nib
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold
+
 # =========================
 # Parameters
 # =========================
 nSes = 4
-nRuns = 8
 nFolds = 8
-n_reps = 8  # repeat of condition within a run
 n_components = 0.95
 n_permutations = 1000
-n_processors = 8
-
-subID = int(input("SubID=? "))
-exclude = float(input("exclude runs? 0:No 1:Yes"))
-if exclude == 1:
-    if subID == 2:
-        excluded_runID = [3]
-    elif subID == 5:
-        excluded_runID = [12]
-    else:
-        excluded_runID = []
-else:
-    excluded_runID = []
-
-import warnings
-import numpy as np
-np.random.seed(subID)
-import pandas as pd
-import nibabel as nib
-from nilearn.datasets import fetch_surf_fsaverage
-fsaverage = fetch_surf_fsaverage(mesh="fsaverage")
-
-atlas = float(input("Atlas 1:small 2:big"))
-use_gpu = int(input("GPU (Apple MLX)? 0:No 1:Yes [0] ") or 0)  # 1: fit the true and permuted labels at once on the GPU
-
-from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor
+n_processors = 8                        # ROIs in parallel (CPU); use_gpu = 1 runs ROIs one by one
+excluded_runID = {2: [3], 5: [12]}      # runs (1-32) dropped with "exclude runs" = 1
+cv = GroupKFold(n_splits=nFolds)
 
 # =========================
 # Paths
 # =========================
-base_dir = Path("single_beta")
+base_dir = Path("single_beta")  # GLMsingle betas, as in condition_decoding.py
 save_dir = Path("decoding_summary_subcategory")
-save_dir.mkdir(parents=True, exist_ok=True)
 
 
 # =========================
-# Load beta (parallel over sessions)
+# Load betas
 # =========================
-def load_and_process_beta(ses):
-    filename = base_dir / f'beta_condition_specific_sub{subID}_ses{ses}.npz'
-    try:
-        beta_condition_specific = np.load(filename)
+def load_beta(subID, content):
+    """GLMsingle betas of one observer for one content ("Face" or "Scene"), averaged over the
+    10 one-second samples of each phase, as in condition_decoding.py.
 
-        beta_FP  = beta_condition_specific['arr_0'].reshape(beta_condition_specific['arr_0'].shape[0], -1, 10).mean(axis=2)
-        beta_SP  = beta_condition_specific['arr_1'].reshape(beta_condition_specific['arr_1'].shape[0], -1, 10).mean(axis=2)
-        beta_FWM = beta_condition_specific['arr_2'].reshape(beta_condition_specific['arr_2'].shape[0], -1, 10).mean(axis=2)
-        beta_SWM = beta_condition_specific['arr_3'].reshape(beta_condition_specific['arr_3'].shape[0], -1, 10).mean(axis=2)
-
-        print(f"Loaded {filename}")
-        return beta_FP, beta_SP, beta_FWM, beta_SWM
-    except FileNotFoundError:
-        print(f"File {filename} not found. Skipping.")
-        return None
-
-all_beta_FP, all_beta_SP, all_beta_FWM, all_beta_SWM = [], [], [], []
-
-with ProcessPoolExecutor(max_workers=4) as executor:
-    results = list(executor.map(load_and_process_beta, range(1, nSes + 1)))
-
-for res in results:
-    if res is not None:
-        beta_FP, beta_SP, beta_FWM, beta_SWM = res
-        all_beta_FP.append(beta_FP)
-        all_beta_SP.append(beta_SP)
-        all_beta_FWM.append(beta_FWM)
-        all_beta_SWM.append(beta_SWM)
-
-beta_FP_concat  = np.concatenate(all_beta_FP, axis=1)
-beta_SP_concat  = np.concatenate(all_beta_SP, axis=1)
-beta_FWM_concat = np.concatenate(all_beta_FWM, axis=1)
-beta_SWM_concat = np.concatenate(all_beta_SWM, axis=1)
+    Returns perception and maintenance betas, each (trials, vertices [R, L]), float32,
+    trials in chronological order (row i is the same trial in both).
+    """
+    i_P, i_WM = (0, 2) if content == "Face" else (1, 3)   # arr_0..3 = FP, SP, FWM, SWM
+    P, WM = [], []
+    for ses in range(1, nSes + 1):
+        d = np.load(base_dir / f"beta_condition_specific_sub{subID}_ses{ses}.npz")
+        P.append(d[f"arr_{i_P}"].reshape(d[f"arr_{i_P}"].shape[0], -1, 10).mean(axis=2))
+        WM.append(d[f"arr_{i_WM}"].reshape(d[f"arr_{i_WM}"].shape[0], -1, 10).mean(axis=2))
+    return np.concatenate(P, axis=1).T, np.concatenate(WM, axis=1).T
 
 
 # =========================
-# Load behavior & exclude runs (rows)
+# Load subcategory labels
 # =========================
-df = pd.read_csv(f'../../experiment/rawdata/sub{subID}/rawdata_PRMdecoding_exp1_{subID}.csv')  # as in subcategory_decoding_LSA.py
+def load_labels(subID, content):
+    """Subcategory (1-4) of the cued image and run (0-31) of each trial cued to one content,
+    in the trial order of load_beta."""
+    df = pd.read_csv(f"../../experiment/rawdata/sub{subID}/rawdata_PRMdecoding_exp1_{subID}.csv")
+    run = np.arange(len(df)) // 16  # the csv has no run column; trials are in order, 16 per run
 
-if exclude == 1:
-    excluded_rows = []
-    for run in excluded_runID:
-        start = (run - 1) * 16
-        end   = run * 16
-        excluded_rows.extend(range(start, end))
-    print("Excluded rows:", excluded_rows)
-    df_clean = df.drop(excluded_rows).reset_index(drop=True)
-else:
-    df_clean = df
+    # The cue order must match the order of the perception events used in the GLM
+    for r in np.unique(run):
+        ev = pd.read_csv(f"../GLM/event/event_sub{subID}_run{r + 1}.csv").sort_values("onset")
+        ev_P = ev[ev["trial_type"].isin(["PFace", "PScene"])]  # one perception event per trial
+        cue = np.where(ev_P["trial_type"] == "PFace", 1, 2)    # 1 = face, 2 = scene, as in Cue
+        if not np.array_equal(cue, df["Cue"].to_numpy()[run == r]):
+            raise ValueError(f"cue order mismatch: sub{subID} run{r + 1}")
 
-cueF_df = df_clean[df_clean['Cue'] == 1]
-categoryF = list(zip(cueF_df['FaceCategory'], cueF_df['SceneCategory']))
-
-cueS_df = df_clean[df_clean['Cue'] == 2]
-categoryS = list(zip(cueS_df['FaceCategory'], cueS_df['SceneCategory']))
-
-
-# =========================
-# Exclude beta columns (runs) if needed
-# =========================
-excluded_cols = []
-for run in excluded_runID:
-    start = (run - 1) * n_reps
-    end   = run * n_reps
-    excluded_cols.extend(range(start, end))
-print("Excluded columns:", excluded_cols)
-
-def exclude_columns(mat, excluded_cols):
-    keep = np.setdiff1d(np.arange(mat.shape[1]), excluded_cols)
-    return mat[:, keep]
-
-beta_FP_concat  = exclude_columns(beta_FP_concat,  excluded_cols)
-beta_SP_concat  = exclude_columns(beta_SP_concat,  excluded_cols)
-beta_FWM_concat = exclude_columns(beta_FWM_concat, excluded_cols)
-beta_SWM_concat = exclude_columns(beta_SWM_concat, excluded_cols)
+    cue_code = 1 if content == "Face" else 2
+    cued = (df["Cue"] == cue_code).to_numpy()  # trials cued to this content
+    return df[f"{content}Category"].to_numpy()[cued], run[cued]
 
 
 # =========================
-# Stratify by (FaceCategory, SceneCategory) combination
+# Binary axes
 # =========================
-n_voxel, n_trials = beta_FP_concat.shape
+def make_axes(subcategory, content):
+    """Binary axes of one content: {name: (y, use)}.
 
-unique_conditions = sorted(set(categoryF))
-n_cond = len(unique_conditions)
-
-trials_per_condF = [categoryF.count(cond) for cond in unique_conditions]
-trials_per_condS = [categoryS.count(cond) for cond in unique_conditions]
-
-beta_FP_stratified  = np.empty((n_voxel, n_trials))
-beta_SP_stratified  = np.empty((n_voxel, n_trials))
-beta_FWM_stratified = np.empty((n_voxel, n_trials))
-beta_SWM_stratified = np.empty((n_voxel, n_trials))
-
-run_indicesF = np.empty((n_trials), dtype=int)
-run_indicesS = np.empty((n_trials), dtype=int)
-
-end = 0
-for cond_idx, cond in enumerate(unique_conditions):
-    trial_indices = [i for i, cat in enumerate(categoryF) if cat == cond]
-    start = end
-    end = start + int(trials_per_condF[cond_idx])
-
-    beta_FP_stratified[:, start:end]  = beta_FP_concat[:, trial_indices]
-    beta_FWM_stratified[:, start:end] = beta_FWM_concat[:, trial_indices]
-    run_indicesF[start:end] = np.array([i // n_reps for i in trial_indices], dtype=int)
-
-end = 0
-for cond_idx, cond in enumerate(unique_conditions):
-    trial_indices = [i for i, cat in enumerate(categoryS) if cat == cond]
-    start = end
-    end = start + int(trials_per_condS[cond_idx])
-
-    beta_SP_stratified[:, start:end]  = beta_SP_concat[:, trial_indices]
-    beta_SWM_stratified[:, start:end] = beta_SWM_concat[:, trial_indices]
-    run_indicesS[start:end] = np.array([i // n_reps for i in trial_indices], dtype=int)
-
-# multi-class labels (4-class)
-condition_list_F = np.repeat([i[0] for i in unique_conditions], trials_per_condF)
-condition_list_S = np.repeat([i[1] for i in unique_conditions], trials_per_condS)
-
-# binary labels
-condition_list_F_race = np.where(condition_list_F < 3, 1, 2)
-condition_list_F_sex  = np.where(condition_list_F % 2 == 1, 1, 2)
-condition_list_S_naturalness = np.where(condition_list_S < 3, 1, 2)
-condition_list_S_openness    = np.where(condition_list_S % 2 == 1, 1, 2)
+    subcategory: subcategory (1-4) of each trial, from load_labels.
+    y: class (0 or 1) of each trial; use: trials that enter the axis (all trials for the first
+    two axes, the trials of the two subcategories for a pair).
+    """
+    names = ("race", "sex") if content == "Face" else ("naturalness", "openness")
+    every = np.ones(len(subcategory), dtype=bool)
+    axes = {
+        names[0]: (np.where(subcategory < 3, 0, 1), every),        # subcategories 1, 2 vs 3, 4
+        names[1]: (np.where(subcategory % 2 == 1, 0, 1), every),   # subcategories 1, 3 vs 2, 4
+    }
+    for a, b in [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)]:
+        axes[f"pair{a}{b}"] = (np.where(subcategory == b, 1, 0), (subcategory == a) | (subcategory == b))
+    return axes
 
 
 # =========================
 # Atlas / ROI mask
 # =========================
-left_labels_array, ctab, names = nib.freesurfer.read_annot('atlas_label/lh.HCP-MMP1.annot')
-right_labels_array, ctab, names = nib.freesurfer.read_annot('atlas_label/rh.HCP-MMP1.annot')
+def load_rois(atlas):
+    """ROIs and the HCP-MMP1 label of every vertex.
 
-if atlas == 1:
-    names = [name.decode('utf-8').removeprefix('R_').removesuffix('_ROI') for name in names]
-    names = names[1:]
-    mask = range(1, 181)
-elif atlas == 2:
-    import json
-    file_path = 'Glasser_mask_new.json'
-    with open(file_path, 'r') as json_file:
-        mask = json.load(json_file)
-    labels = list(mask.keys())
+    atlas = 1: 180 parcels; atlas = 2: 22 regions (Glasser_mask_new.json).
+    Returns rois, [(name, parcel labels)], and labels, (vertices [R, L],) as the betas.
+    """
+    lh, _, _ = nib.freesurfer.read_annot("atlas_label/lh.HCP-MMP1.annot")
+    rh, _, names = nib.freesurfer.read_annot("atlas_label/rh.HCP-MMP1.annot")
+    labels = np.concatenate([rh, lh])  # LSA betas are stacked [R, L]
+    if atlas == 1:
+        names = [n.decode("utf-8").removeprefix("R_").removesuffix("_ROI") for n in names][1:]
+        rois = [(name, [i + 1]) for i, name in enumerate(names)]
+    else:
+        with open("Glasser_mask_new.json") as f:
+            rois = list(json.load(f).items())
+    return rois, labels
 
 
 # =========================
 # Decoding tools
 # =========================
-from sklearn.preprocessing import StandardScaler
-from sklearn.decomposition import PCA
-from sklearn.model_selection import GroupKFold
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
+def permute_within_run(y, run, n_permutations, rng):
+    """(n_permutations, trials) labels, permuted within each run.
 
-cv = GroupKFold(n_splits=nFolds)
+    y, run: (trials,), class and run of the trials of one axis (the same trials in both phases).
+    """
+    out = np.empty((n_permutations, len(y)), dtype=y.dtype)
+    for perm in range(n_permutations):
+        for r in np.unique(run):
+            idx = run == r
+            out[perm, idx] = rng.permutation(y[idx])
+    return out
+
+def standardize_within_run(P, WM, run):
+    """Standardize each run by the mean and SD over all its trials (both phases) and ROI vertices.
+
+    P, WM: (trials, ROI vertices), the same trials in both; run: (trials,).
+    """
+    P, WM = P.copy(), WM.copy()
+    for r in np.unique(run):
+        idx = run == r
+        block = np.concatenate([P[idx], WM[idx]])  # both phases together
+        mean, sd = block.mean(), block.std()
+        P[idx] = (P[idx] - mean) / sd
+        WM[idx] = (WM[idx] - mean) / sd
+    return P, WM
 
 def fit_logistic_gpu(X, Y, n_newton=40, n_cg=60, tol=1e-2):
     """L2 logistic regression (C = 1, intercept penalized as in liblinear) for all label columns at once,
@@ -250,7 +206,6 @@ def fit_logistic_gpu(X, Y, n_newton=40, n_cg=60, tol=1e-2):
         warnings.warn(f"fit_logistic_gpu: largest |gradient| {max_grad:.3g} >= {tol}")
     return np.array(W)
 
-
 def fit_predict(X_train, Y_train, X_tests, use_gpu=0):
     """Fit one L2 logistic regression (C = 1, liblinear) per label column and predict the test sets.
 
@@ -262,254 +217,148 @@ def fit_predict(X_train, Y_train, X_tests, use_gpu=0):
     if use_gpu == 1:
         W = fit_logistic_gpu(X_train, Y_train)
         return [(np.hstack([X, np.ones((len(X), 1))]) @ W >= 0).astype(int) for X in X_tests]
-    preds = [np.empty((len(X), Y_train.shape[1]), dtype=int) for X in X_tests]
+    preds =[np.empty((len(X), Y_train.shape[1]), dtype=int) for X in X_tests]
     for c in range(Y_train.shape[1]):
         clf = LogisticRegression(solver="liblinear").fit(X_train, Y_train[:, c])
         for pred, X in zip(preds, X_tests):
             pred[:, c] = clf.predict(X)
     return preds
 
-def _permute_within_run(condition_list, run_list, n_permutations, rng):
-    """(n_permutations, N) label permutations within each run, drawn from rng (np.random.RandomState).
-    A dedicated rng: liblinear draws from the global NumPy RNG at every fit."""
-    all_shuffled = np.empty((n_permutations, len(condition_list)), dtype=condition_list.dtype)
-    runs = np.unique(run_list)
-    for perm in range(n_permutations):
-        shuf = condition_list.copy()
-        for r in runs:
-            idx = np.where(run_list == r)[0]
-            shuf[idx] = rng.permutation(condition_list[idx])
-        all_shuffled[perm] = shuf
-    return all_shuffled
+def decode_axis(P, WM, y, run, n_permutations, rng, use_gpu=0):
+    """P, WM, CCGP and XOR decoding of one binary axis, with permutation nulls.
 
-def _standardize_within_run(X, beta_array_ROI, run_list):
-    """standardize within each run: one mean and SD per run, over all its trials (both phases) and
-    vertices (in-place on X)."""
-    for r in np.unique(run_list):
-        idx = np.where(run_list == r)[0]
-        block = beta_array_ROI[idx]
-        X[idx] = (block - block.mean()) / block.std()
-    return X
+    P, WM: (trials, ROI vertices), standardized, the same trials in both; y: (trials,), classes 0/1;
+    run: (trials,). Cross-validation: GroupKFold by run, PCA (n_components) fitted on the training set.
+    Nulls permute the labels within run in one phase only (P-shuffled or WM-shuffled).
+    use_gpu: passed to fit_predict.
+    """
+    # Column c of Y_P and Y_WM is one label set for the two phases:
+    # 0 = true; 1..N = P shuffled, WM true; N+1..2N = P true, WM shuffled
+    N = n_permutations
+    y_col = y.reshape(-1, 1)               # column vector (trials, 1)
+    y_rep = np.tile(y_col, (1, N))         # (trials, N), true labels repeated
+    Y_P = np.hstack([y_col, permute_within_run(y, run, N, rng).T, y_rep])   # labels of the P trials
+    Y_WM = np.hstack([y_col, y_rep, permute_within_run(y, run, N, rng).T])  # labels of the WM trials
+    P_cols, WM_cols = np.r_[0:N + 1], np.r_[0, N + 1:2 * N + 1]  # columns whose training labels differ
+
+    correct = {k: np.zeros(2 * N + 1) for k in ("P", "WM", "PtoWM", "WMtoP", "XOR")}
+    n_test = 0
+    # Folds depend only on run; P and WM share rows, so the same train/test rows serve both phases
+    for train, test in cv.split(P, y, groups=run):
+        # Train on P, test on P (P decoding) and on WM (CCGP, P -> WM)
+        pca = PCA(n_components=n_components).fit(P[train])
+        pred_P, pred_PtoWM = fit_predict(pca.transform(P[train]), Y_P[train][:, P_cols],
+                                         [pca.transform(P[test]), pca.transform(WM[test])], use_gpu)
+        # The P classifier sees only P labels; in columns N+1..2N only WM is shuffled,
+        # so these columns equal column 0: copy its prediction instead of refitting
+        # ([:, :1] keeps column 0 2-D for hstack)
+        pred_P = np.hstack([pred_P, np.repeat(pred_P[:, :1], N, axis=1)])
+        pred_PtoWM = np.hstack([pred_PtoWM, np.repeat(pred_PtoWM[:, :1], N, axis=1)])
+
+        # Train on WM, test on WM (WM decoding) and on P (CCGP, WM -> P)
+        pca = PCA(n_components=n_components).fit(WM[train])
+        pred_WM, pred_WMtoP = fit_predict(pca.transform(WM[train]), Y_WM[train][:, WM_cols],
+                                          [pca.transform(WM[test]), pca.transform(P[test])], use_gpu)
+        # The WM classifier sees only WM labels; in columns 1..N only P is shuffled,
+        # so these columns equal column 0: copy its prediction instead of refitting
+        pred_WM = np.hstack([pred_WM[:, :1], np.repeat(pred_WM[:, :1], N, axis=1), pred_WM[:, 1:]])
+        pred_WMtoP = np.hstack([pred_WMtoP[:, :1], np.repeat(pred_WMtoP[:, :1], N, axis=1), pred_WMtoP[:, 1:]])
+
+        # XOR: {P class 0, WM class 1} vs {P class 1, WM class 0}, both phases in train and test
+        X_train = np.vstack([P[train], WM[train]])
+        Y_XOR_train = np.vstack([Y_P[train], 1 - Y_WM[train]])
+        Y_XOR_test = np.vstack([Y_P[test], 1 - Y_WM[test]])
+        pca = PCA(n_components=n_components).fit(X_train)
+        (pred_XOR,) = fit_predict(pca.transform(X_train), Y_XOR_train,
+                                  [pca.transform(np.vstack([P[test], WM[test]]))], use_gpu)
+
+        correct["P"] += (pred_P == Y_P[test]).sum(0)
+        correct["PtoWM"] += (pred_PtoWM == Y_WM[test]).sum(0)
+        correct["WM"] += (pred_WM == Y_WM[test]).sum(0)
+        correct["WMtoP"] += (pred_WMtoP == Y_P[test]).sum(0)
+        correct["XOR"] += (pred_XOR == Y_XOR_test).sum(0)
+        n_test += len(test)
+
+    acc = {k: v / (2 * n_test if k == "XOR" else n_test) for k, v in correct.items()}
+    ccgp = (acc["PtoWM"] + acc["WMtoP"]) / 2
+    observed = {"P": acc["P"][0], "WM": acc["WM"][0], "CCGP": ccgp[0], "XOR": acc["XOR"][0]}
+    nulls = {  # name: (observed accuracy, null distribution)
+        "P": (observed["P"], acc["P"][1:N + 1]),     # P shuffled (columns N+1..2N equal the observed P accuracy)
+        "WM": (observed["WM"], acc["WM"][N + 1:]),   # WM shuffled (columns 1..N equal the observed WM accuracy)
+        "CCGP2": (observed["CCGP"], (ccgp[1:N + 1] + ccgp[N + 1:]) / 2),          # mean of the two one-phase nulls
+        "XOR2": (observed["XOR"], (acc["XOR"][1:N + 1] + acc["XOR"][N + 1:]) / 2),
+    }
+    out = dict(observed)
+    for k, (obs, null) in nulls.items():
+        out[f"{k}_nullmean"] = null.mean()
+        out[f"{k}_p"] = np.mean(null >= obs)
+        out[f"{k}_z"] = (obs - null.mean()) / null.std() if null.std() > 0 else np.nan
+    return out
 
 
 # =========================
-# ROI worker: run both (1) face/scene subcategories (mean of 6 pairs) and (2) detailed binary boundaries
+# ROI worker (spawn-safe: everything passed via args)
 # =========================
-category_boundary = ['race', 'sex', 'naturalness', 'openness']
+CONTENT_CODE = {"Scene": 0, "Face": 1}  # part of the seed, so scene results do not depend on include_face
 
 def decode_roi(args):
-    mask_index, mask_name, mask_id = args
-    print(f"{mask_name=}")
-    rng = np.random.RandomState(1000 * subID + mask_index)   # permutations, fixed per ROI
-
-    roi_indiceL = np.isin(left_labels_array, mask_id)
-    roi_indiceR = np.isin(right_labels_array, mask_id)
-    roi_indice = np.concatenate([roi_indiceR, roi_indiceL])
-
-    out = {}
-
-    # ---------- (A) face / scene subcategories: mean of the 6 pairwise (binary) decodings ----------
-    for cb in ["face", "scene"]:
-        if cb == "face":
-            beta_array_ROI = np.concatenate([beta_FP_stratified.T, beta_FWM_stratified.T], axis=0)[:, roi_indice]
-            condition_list = np.tile(condition_list_F, 2)
-            run_list = np.concatenate([run_indicesF, run_indicesF])
-        else:
-            beta_array_ROI = np.concatenate([beta_SP_stratified.T, beta_SWM_stratified.T], axis=0)[:, roi_indice]
-            condition_list = np.tile(condition_list_S, 2)
-            run_list = np.concatenate([run_indicesS, run_indicesS])
-
-        X_all = beta_array_ROI.astype(np.float32)
-        X_all = _standardize_within_run(X_all, beta_array_ROI, run_list)   # over the trials of all 4 subcategories
-
-        pair_acc, pair_null = [], []
-        for pair in [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)]:
-            use = np.isin(condition_list, pair)                            # trials of the two subcategories
-            X, y_pair, run_pair = X_all[use], condition_list[use], run_list[use]
-            all_shuf = _permute_within_run(y_pair, run_pair, n_permutations, rng)
-            # one 0/1 label column per label set: column 0 = true labels, columns 1..N = permutations
-            Y = (np.column_stack([y_pair, all_shuf.T]) == max(pair)).astype(int)
-
-            acc_list = []
-            null = np.zeros((n_permutations, nFolds))
-
-            for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, y_pair, groups=run_pair)):
-                pca = PCA(n_components=n_components)
-                X_train_pca = pca.fit_transform(X[train_idx])
-                X_test_pca  = pca.transform(X[test_idx])
-
-                (pred,) = fit_predict(X_train_pca, Y[train_idx], [X_test_pca], use_gpu)
-                acc = (pred == Y[test_idx]).mean(axis=0)   # accuracy of each label column
-                acc_list.append(acc[0])
-                null[:, fold_idx] = acc[1:]
-
-            pair_acc.append(np.mean(acc_list))
-            pair_null.append(null.mean(axis=1))
-
-        acc_mean = float(np.mean(pair_acc))               # mean over the 6 pairs
-        null_mean = np.mean(pair_null, axis=0)            # permutation i: mean over the 6 pairs
-        p_value = float(np.mean(null_mean >= acc_mean))
-        z_value = (acc_mean - float(null_mean.mean())) / float(null_mean.std())   # SD with ddof = 0, as in condition_decoding.py
-
-        out[cb] = {"accuracy": acc_mean, "p_value": p_value, "z_value": float(z_value)}
-        print(f"ROI: {mask_name}, category: {cb}, result: {out[cb]}")
-
-    # ---------- (B) detailed binary boundaries ----------
-    for cb in category_boundary:
-        print('category boundary:', cb)
-
-        if cb == 'race':
-            beta_array_ROI = np.concatenate([beta_FP_stratified.T, beta_FWM_stratified.T], axis=0)[:, roi_indice]
-            condition_list = np.tile(condition_list_F_race, 2)
-            run_list = np.concatenate([run_indicesF, run_indicesF])
-        elif cb == 'sex':
-            beta_array_ROI = np.concatenate([beta_FP_stratified.T, beta_FWM_stratified.T], axis=0)[:, roi_indice]
-            condition_list = np.tile(condition_list_F_sex, 2)
-            run_list = np.concatenate([run_indicesF, run_indicesF])
-        elif cb == 'naturalness':
-            beta_array_ROI = np.concatenate([beta_SP_stratified.T, beta_SWM_stratified.T], axis=0)[:, roi_indice]
-            condition_list = np.tile(condition_list_S_naturalness, 2)
-            run_list = np.concatenate([run_indicesS, run_indicesS])
-        elif cb == 'openness':
-            beta_array_ROI = np.concatenate([beta_SP_stratified.T, beta_SWM_stratified.T], axis=0)[:, roi_indice]
-            condition_list = np.tile(condition_list_S_openness, 2)
-            run_list = np.concatenate([run_indicesS, run_indicesS])
-
-        X = beta_array_ROI.astype(np.float32)
-        X = _standardize_within_run(X, beta_array_ROI, run_list)
-        all_shuf = _permute_within_run(condition_list, run_list, n_permutations, rng)
-        # one 0/1 label column per label set (classes 1/2 -> 0/1): column 0 = true labels, columns 1..N = permutations
-        Y = (np.column_stack([condition_list, all_shuf.T]) == 2).astype(int)
-
-        acc_list = []
-        null = np.zeros((n_permutations, nFolds))
-
-        for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, condition_list, groups=run_list)):
-            pca = PCA(n_components=n_components)
-            X_train_pca = pca.fit_transform(X[train_idx])
-            X_test_pca  = pca.transform(X[test_idx])
-
-            (pred,) = fit_predict(X_train_pca, Y[train_idx], [X_test_pca], use_gpu)
-            acc = (pred == Y[test_idx]).mean(axis=0)   # accuracy of each label column
-            acc_list.append(acc[0])
-            null[:, fold_idx] = acc[1:]
-
-        acc_mean = float(np.mean(acc_list))
-        null_mean = null.mean(axis=1)
-        p_value = float(np.mean(null_mean >= acc_mean))
-        z_value = (acc_mean - float(null_mean.mean())) / float(null_mean.std())   # SD with ddof = 0, as in condition_decoding.py
-
-        out[cb] = {"accuracy": acc_mean, "p_value": p_value, "z_value": float(z_value)}
-        print(f"ROI: {mask_name}, category: {cb}, result: {out[cb]}")
-
-    return mask_index, mask_name, out
+    """All axes of one ROI. data: {content: (P, WM, subcategory, run)}, P and WM restricted to the ROI."""
+    roi_index, roi_name, data, subID, use_gpu = args
+    rows = []
+    for content, (P, WM, subcategory, run) in data.items():
+        rng = np.random.default_rng([subID, roi_index, CONTENT_CODE[content]])
+        P, WM = standardize_within_run(P, WM, run)
+        for axis, (y, use) in make_axes(subcategory, content).items():
+            res = decode_axis(P[use], WM[use], y[use], run[use], n_permutations, rng, use_gpu)
+            rows.append(dict(ROI=roi_name, content=content, axis=axis, **res))
+    print(f"done: {roi_name}", flush=True)
+    return rows
 
 
 # =========================
-# Run (parallel over ROIs)
+# MAIN (spawn-safe)
 # =========================
-if atlas == 1:
-    args_list = [(i, name, id_) for i, (name, id_) in enumerate(zip(names, mask))]
-elif atlas == 2:
-    args_list = [(i, name, id_) for i, (name, id_) in enumerate(mask.items())]
+def main():
+    subID = int(input("SubID=? "))
+    exclude = int(input("exclude runs? 0:No 1:Yes "))
+    atlas = int(input("Atlas 1:small 2:big "))
+    include_face = int(input("include face? 0:No 1:Yes [1] ") or 1)
+    use_gpu = int(input("GPU (Apple MLX)? 0:No 1:Yes [0] ") or 0)
 
-if use_gpu == 1:   # one GPU: ROIs one by one
-    results = [decode_roi(a) for a in args_list]
-else:
-    with ProcessPoolExecutor(max_workers=n_processors) as executor:
-        results = list(executor.map(decode_roi, args_list))
+    drop = [r - 1 for r in excluded_runID.get(subID, [])] if exclude == 1 else []  # runs 0-31
+    contents = ["Scene", "Face"] if include_face == 1 else ["Scene"]
+    rois, labels = load_rois(atlas)
 
-# CSV順を安定化
-results = sorted(results, key=lambda x: x[0])
+    data = {}
+    for content in contents:
+        subcategory, run = load_labels(subID, content)
+        P, WM = load_beta(subID, content)
+        if len(P) != len(subcategory):
+            raise ValueError(f"{content}: {len(P)} betas but {len(subcategory)} trials")
+        keep = ~np.isin(run, drop)
+        data[content] = (P[keep], WM[keep], subcategory[keep], run[keep])
+
+    args_list = []
+    for i, (name, ids) in enumerate(rois):
+        v = np.isin(labels, ids)  # vertices of the ROI
+        args_list.append((i, name, {c: (P[:, v], WM[:, v], s, r) for c, (P, WM, s, r) in data.items()},
+                          subID, use_gpu))
+
+    if use_gpu == 1:  # one GPU: ROIs one by one
+        results = [decode_roi(a) for a in args_list]
+    else:             # run with OMP_NUM_THREADS=1
+        with ProcessPoolExecutor(max_workers=n_processors) as executor:
+            results = list(executor.map(decode_roi, args_list))
+
+    rows = [row for roi_rows in results for row in roi_rows]  # flatten: one row per ROI x content x axis
+    df = pd.DataFrame(rows)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    tag = "smallROI" if atlas == 1 else "bigROI"
+    suffix = "_exclude" if drop else ""
+    out_csv = save_dir / f"summary_subcategory_{tag}_{subID}{suffix}.csv"
+    df.to_csv(out_csv, index=False)
+    print("Saved:", out_csv)
 
 
-# =========================
-# Save CSV (4-class face/scene)
-# =========================
-roi_names = []
-accuracy_face, p_face, z_face = [], [], []
-accuracy_scene, p_scene, z_scene = [], [], []
-
-for mask_index, mask_name, res in results:
-    roi_names.append(mask_name)
-    accuracy_face.append(res['face']['accuracy'])
-    p_face.append(res['face']['p_value'])
-    z_face.append(res['face']['z_value'])
-    accuracy_scene.append(res['scene']['accuracy'])
-    p_scene.append(res['scene']['p_value'])
-    z_scene.append(res['scene']['z_value'])
-
-df_results = pd.DataFrame({
-    'ROI': roi_names,
-    'Face_Accuracy': accuracy_face,
-    'Face_p_value': p_face,
-    'Face_z_value': z_face,
-    'Scene_Accuracy': accuracy_scene,
-    'Scene_p_value': p_scene,
-    'Scene_z_value': z_scene,
-})
-
-if atlas == 1:
-    if exclude == 1 and subID in (2, 5):
-        out_csv = save_dir /f'summary_category_decoding_smallROI_{subID}_exclude.csv'    
-    else:
-        out_csv = save_dir /f'summary_category_decoding_smallROI_{subID}.csv'   
-elif atlas == 2:
-    if exclude == 1 and subID in (2, 5):
-        out_csv = save_dir /f'summary_category_decoding_bigROI_{subID}_exclude.csv' 
-    else:
-        out_csv = save_dir /f'summary_category_decoding_bigROI_{subID}.csv' 
-df_results.to_csv(out_csv, index=False)
-
-# =========================
-# Save CSV (binary boundaries)
-# =========================
-accuracy_race, p_race, z_race = [], [], []
-accuracy_sex, p_sex, z_sex = [], [], []
-accuracy_naturalness, p_naturalness, z_naturalness = [], [], []
-accuracy_openness, p_openness, z_openness = [], [], []
-
-for mask_index, mask_name, res in results:
-    accuracy_race.append(res['race']['accuracy'])
-    p_race.append(res['race']['p_value'])
-    z_race.append(res['race']['z_value'])
-
-    accuracy_sex.append(res['sex']['accuracy'])
-    p_sex.append(res['sex']['p_value'])
-    z_sex.append(res['sex']['z_value'])
-
-    accuracy_naturalness.append(res['naturalness']['accuracy'])
-    p_naturalness.append(res['naturalness']['p_value'])
-    z_naturalness.append(res['naturalness']['z_value'])
-
-    accuracy_openness.append(res['openness']['accuracy'])
-    p_openness.append(res['openness']['p_value'])
-    z_openness.append(res['openness']['z_value'])
-
-df_results = pd.DataFrame({
-    'ROI': roi_names,
-    'Race_Accuracy': accuracy_race,
-    'Race_p_value': p_race,
-    'Race_z_value': z_race,
-    'Sex_Accuracy': accuracy_sex,
-    'Sex_p_value': p_sex,
-    'Sex_z_value': z_sex,
-    'Naturalness_Accuracy': accuracy_naturalness,
-    'Naturalness_p_value': p_naturalness,
-    'Naturalness_z_value': z_naturalness,
-    'Openness_Accuracy': accuracy_openness,
-    'Openness_p_value': p_openness,
-    'Openness_z_value': z_openness,
-})
-
-if atlas == 1:
-    if exclude == 1 and subID in (2, 5):
-        out_csv = save_dir /f'summary_detailed_category_decoding_smallROI_{subID}_exclude.csv'
-    else:
-        out_csv = save_dir /f'summary_detailed_category_decoding_smallROI_{subID}.csv'
-elif atlas == 2:
-    if exclude == 1 and subID in (2, 5):
-        out_csv = save_dir /f'summary_detailed_category_decoding_bigROI_{subID}_exclude.csv'
-    else:
-        out_csv = save_dir /f'summary_detailed_category_decoding_bigROI_{subID}.csv'
-df_results.to_csv(out_csv, index=False)
+if __name__ == "__main__":
+    main()
