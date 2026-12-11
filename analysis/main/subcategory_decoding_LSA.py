@@ -12,7 +12,8 @@ subcategories; face: race, sex, 6 pairs), on the trials cued to that content:
   and the WM-shuffled nulls
 - Seeds fixed per ROI and content
 Output: decoding_summary_subcategory_LSA/summary_subcategory_{smallROI|bigROI}_{subID}[_exclude].csv,
-one row per ROI, content and axis.
+one row per ROI, content and axis, plus axis = "pairmean" per ROI and content: the 6 pairwise
+accuracies averaged, against their nulls averaged over the pairs permutation by permutation.
 Run from analysis/main. use_gpu = 1 needs Apple MLX (not in environment.yml).
 """
 import json
@@ -284,6 +285,11 @@ def decode_axis(P, WM, y, run, n_permutations, rng, use_gpu=0):
         "CCGP2": (observed["CCGP"], (ccgp[1:N + 1] + ccgp[N + 1:]) / 2),          # mean of the two one-phase nulls
         "XOR2": (observed["XOR"], (acc["XOR"][1:N + 1] + acc["XOR"][N + 1:]) / 2),
     }
+    return summarize(observed, nulls), (observed, nulls)   # raw values for the mean over the 6 pairs
+
+
+def summarize(observed, nulls):
+    """observed: {P, WM, CCGP, XOR}; nulls: {name: (observed accuracy, null per permutation)}."""
     out = dict(observed)
     for k, (obs, null) in nulls.items():
         out[f"{k}_nullmean"] = null.mean()
@@ -304,9 +310,18 @@ def decode_roi(args):
     for content, (P, WM, subcategory, run) in data.items():
         rng = np.random.default_rng([subID, roi_index, CONTENT_CODE[content]])
         P, WM = standardize_within_run(P, WM, run)
+        pairs = []   # (observed, nulls) of the 6 pairwise axes
         for axis, (y, use) in make_axes(subcategory, content).items():
-            res = decode_axis(P[use], WM[use], y[use], run[use], n_permutations, rng, use_gpu)
+            res, raw = decode_axis(P[use], WM[use], y[use], run[use], n_permutations, rng, use_gpu)
             rows.append(dict(ROI=roi_name, content=content, axis=axis, **res))
+            if axis.startswith("pair"):
+                pairs.append(raw)
+        # Mean of the 6 pairwise decodings: observed accuracies averaged over pairs, and each null
+        # averaged over pairs permutation by permutation
+        observed = {k: np.mean([o[k] for o, _ in pairs]) for k in ("P", "WM", "CCGP", "XOR")}
+        nulls = {k2: (observed[k], np.mean([n[k2][1] for _, n in pairs], axis=0))
+                 for k, k2 in (("P", "P"), ("WM", "WM"), ("CCGP", "CCGP2"), ("XOR", "XOR2"))}
+        rows.append(dict(ROI=roi_name, content=content, axis="pairmean", **summarize(observed, nulls)))
     print(f"done: {roi_name}", flush=True)
     return rows
 
