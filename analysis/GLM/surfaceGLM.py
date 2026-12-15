@@ -1,5 +1,7 @@
 """
 Run-wise surface GLM with optional motion censoring (spike regressors).
+- Optional WM late window (prompt "WM window"): the WM regressors model only the last 5 s of each
+  maintenance period (P stays 10 s); outputs go to runwise_beta_WMlate/ and design_matrix_WMlate/
 - Shifts event onsets by 4 TR (run_start is the 5th scanner trigger; see ONSET_SHIFT)
 - Builds design matrices (SPM HRF + polynomial drift + motion regressors)
 - Loads fsaverage/fsnative surface time series (L/R), concatenates hemispheres
@@ -13,6 +15,7 @@ Run-wise surface GLM with optional motion censoring (spike regressors).
 # User settings
 # =========================
 subID = input("subID: ")
+wm_late = int(float(input("WM window? 0:full 1:late 5 s ")))  # 1: WM regressors model only the last 5 s of maintenance
 motion_censoring = 1  # set 0 to skip censoring (spike regressors)
 brain_space = "fsaverage"  # or "fsnative"
 
@@ -77,9 +80,10 @@ fs_dir = cwd / brain_space
 space_suffix = f"space-{brain_space}"
 
 # Output dirs
-design_dir = cwd / "design_matrix"
-fd_dir = cwd / "FD"
-output_dir = cwd / "runwise_beta"
+sfx = "_WMlate" if wm_late == 1 else ""
+design_dir = cwd / f"design_matrix{sfx}"   # the design differs between WM windows
+fd_dir = cwd / "FD"                        # FD does not depend on the design, shared
+output_dir = cwd / f"runwise_beta{sfx}"
 ensure_dir(design_dir)
 ensure_dir(fd_dir)
 ensure_dir(output_dir)
@@ -101,6 +105,10 @@ event_files = [cwd / "event" / f"event_sub{subID}_run{i}.csv" for i in range(1, 
 events = [pd.read_csv(f) for f in event_files]
 for ev in events:
     ev["onset"] = ev["onset"] + ONSET_SHIFT
+    if wm_late == 1:   # WM boxcar = last 5 s of each maintenance period (P stays 10 s)
+        wm = ev["trial_type"].isin(["WMFace", "WMScene"])
+        ev.loc[wm, "onset"] = ev.loc[wm, "onset"] + ev.loc[wm, "duration"] - 5.0
+        ev.loc[wm, "duration"] = 5.0
 
 # =========================
 # Build design matrices

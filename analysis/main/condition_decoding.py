@@ -633,7 +633,8 @@ def main():
         "XOR_Decoding_nullmean", "CCGP_Feature_Decoding_nullmean", "CCGP_Task_Decoding_nullmean"
     ])
 
-    out_csv = save_dir / f"summary_{out_tag}_{subID}.csv"
+    # runs excluded (sub2 / sub5 with exclude=1): "_exclude" suffix, as read by tradeoff_figure.subject_csv_path
+    out_csv = save_dir / f"summary_{out_tag}_{subID}{'_exclude' if excluded_runID else ''}.csv"
     df_results.to_csv(out_csv, index=False)
     print("Saved:", out_csv)
 

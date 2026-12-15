@@ -8,6 +8,7 @@ dependencies:
   - scipy=1.16.0
   - pandas=2.3.1
   - matplotlib=3.10.0
+  - libopenblas=0.3.30   # BLAS; other BLAS builds change the last digits of permutation z / p
   - pip
   - pip:
       - nibabel==5.3.2
@@ -15,13 +16,14 @@ dependencies:
       - nipype==1.10.0
       - scikit-learn==1.7.0
       - statsmodels==0.14.5
-      - neuromaps
-      - setuptools
-      - netneurotools
-      - brainsmash
+      - neuromaps==0.0.5
+      - setuptools==82.0.0
+      - netneurotools==0.3.0
+      - brainsmash==0.11.0
       - surfplot==0.2.0      # surface figures (brain maps); pulls in brainspace and vtk
       - brainspace==0.3.0
       - vtk==9.6.2
+      - mlx==0.31.2 ; sys_platform == "darwin" and platform_machine == "arm64"   # optional GPU (Apple Silicon) for condition_decoding.py / subcategory_decoding_LSA.py
 # NOTE: GLMsingle (and its dependency fracridge) are required ONLY to regenerate
 # beta maps from raw data (analysis/GLM/surfaceGLMsingle.py). They are NOT needed
 # to run the demos or the main analyses, which use precomputed beta maps.

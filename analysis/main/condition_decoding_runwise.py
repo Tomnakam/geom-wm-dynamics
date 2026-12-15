@@ -5,6 +5,8 @@ Same analysis as condition_decoding_10s.py; only the input differs:
 - Load run-wise betas (one beta per run and condition; output of GLM/surfaceGLM.py,
   runwise_beta/beta_{subID}.pkl, shape (regressor, vertex [L, R], run);
   regressors 0, 1, 3, 4 = PFace, PScene, WMFace, WMScene, 2 = TestResp)
+- Prompt "WM window": 1 reads runwise_beta_WMlate/ (WM = last 5 s of maintenance) and writes
+  decoding_summary_runwise_WMlate/; 0 (and the demo) uses runwise_beta/ and decoding_summary_runwise/
 - n_reps = 1 (one pattern per run and condition)
 - Seeds fixed per ROI in the worker (1000 * subID + ROI index), so permutations are reproducible
 - Optionally exclude specific poor runs
@@ -669,6 +671,9 @@ def main():
             excluded_runID = []
 
         atlas = int(float(input("Atlas 1:small 2:big 3:benson-ecc ")))
+    # WM window of the betas: 0 = full (runwise_beta/), 1 = last 5 s of maintenance (runwise_beta_WMlate/,
+    # GLM/surfaceGLM.py with "WM window" 1); the demo always uses the full window
+    wm_late = 0 if demo == 1 else int(float(input("WM window? 0:full 1:late 5 s ")))
 
     decodingPCA_n_components = 0.95
 
@@ -677,8 +682,9 @@ def main():
     # permutations: demo only -> 10, else -> 1000
     n_permutations = 10 if demo == 1 else N_PERMUTATIONS
 
-    base_dir = Path("runwise_beta")
-    save_dir = Path("decoding_summary_runwise")
+    sfx = "_WMlate" if wm_late == 1 else ""
+    base_dir = Path(f"runwise_beta{sfx}")
+    save_dir = Path(f"decoding_summary_runwise{sfx}")
     save_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- load betas (one file per observer) ----
@@ -820,7 +826,8 @@ def main():
         "XOR_Decoding_nullmean", "CCGP_Feature_Decoding_nullmean", "CCGP_Task_Decoding_nullmean"
     ])
 
-    out_csv = save_dir / f"summary_{out_tag}_{subID}.csv"
+    # runs excluded (sub2 / sub5 with exclude=1): "_exclude" suffix, as read by tradeoff_figure.subject_csv_path
+    out_csv = save_dir / f"summary_{out_tag}_{subID}{'_exclude' if excluded_runID else ''}.csv"
     df_results.to_csv(out_csv, index=False)
     print("Saved:", out_csv)
 
