@@ -38,6 +38,7 @@ from brainsmash.workbench.geo import cortex
 
 EPS = 1e-6
 SFX = ""   # output-name suffix; set in main() ("_runwise" for run-wise decoding input)
+MASK_STAT = "q"   # ROI/parcel mask statistic: "q" = FDR-corrected (default), "p" = uncorrected; set in main()
 
 
 # =============================================================================
@@ -333,13 +334,17 @@ def run_bigroi_tradeoff(
 
     # ROI mask: face vs scene in perception only (P) and in maintenance only (WM)
     if use_zval_for_group:
-        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(P)", use_zval=True, alpha=0.05)
-        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(WM)", use_zval=True, alpha=0.05)
+        p_feat_P, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(P)", use_zval=True, alpha=0.05)
+        p_feat_WM, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(WM)", use_zval=True, alpha=0.05)
     else:
-        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(P)", use_zval=False, chance=chance, alpha=0.05)
-        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(WM)", use_zval=False, chance=chance, alpha=0.05)
+        p_feat_P, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(P)", use_zval=False, chance=chance, alpha=0.05)
+        p_feat_WM, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(WM)", use_zval=False, chance=chance, alpha=0.05)
 
-    mask = build_roi_mask(q_feat_P, q_feat_WM, q_alpha=q_alpha_mask)
+    # MASK_STAT "p": threshold the uncorrected p-values instead of the FDR q-values (same alpha, q_alpha_mask)
+    if MASK_STAT == "p":
+        mask = build_roi_mask(p_feat_P, p_feat_WM, q_alpha=q_alpha_mask)
+    else:
+        mask = build_roi_mask(q_feat_P, q_feat_WM, q_alpha=q_alpha_mask)
 
     excluded =np.asarray(roi_names)[~mask]
     print(f"\n[BigROI] Excluded ROIs ({excluded.size}):")
@@ -419,13 +424,17 @@ def build_bigroi_scatter_from_csv(
 
     # ROI mask: face vs scene in perception only (P) and in maintenance only (WM), as in run_bigroi_tradeoff
     if use_zval_for_group:
-        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(P)", use_zval=True, alpha=0.05)
-        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(WM)", use_zval=True, alpha=0.05)
+        p_feat_P, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(P)", use_zval=True, alpha=0.05)
+        p_feat_WM, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_zval(WM)", use_zval=True, alpha=0.05)
     else:
-        _, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(P)", use_zval=False, chance=chance, alpha=0.05)
-        _, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(WM)", use_zval=False, chance=chance, alpha=0.05)
+        p_feat_P, q_feat_P, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(P)", use_zval=False, chance=chance, alpha=0.05)
+        p_feat_WM, q_feat_WM, _, _ = group_qvals_over_rois(dfs, "Feature_Decoding_Accuracy(WM)", use_zval=False, chance=chance, alpha=0.05)
 
-    mask = build_roi_mask(q_feat_P, q_feat_WM, q_alpha=q_alpha_mask)
+    # MASK_STAT "p": threshold the uncorrected p-values instead of the FDR q-values (same alpha, q_alpha_mask)
+    if MASK_STAT == "p":
+        mask = build_roi_mask(p_feat_P, p_feat_WM, q_alpha=q_alpha_mask)
+    else:
+        mask = build_roi_mask(q_feat_P, q_feat_WM, q_alpha=q_alpha_mask)
     mask = np.asarray(mask, dtype=bool)
 
     mean_ccgp = np.nanmean(ccgp_feature[:, mask], axis=0)
@@ -577,7 +586,15 @@ def build_finegrained_tradeoff_and_mask(ids, csv_files, index, q_alpha=0.01, mu0
     q_P = fdr_qvals_from_pdict(p_P, all_labels, alpha=0.05)
     q_WM = fdr_qvals_from_pdict(p_WM, all_labels, alpha=0.05)
 
-    keep_mask = (q_P < q_alpha) & (q_WM < q_alpha)
+    # MASK_STAT "p": threshold the uncorrected p-values instead of the FDR q-values (same alpha, q_alpha)
+    if MASK_STAT == "p":
+        # p-value dicts {parcel label: p} -> arrays in the order of all_labels (same order as q_P / q_WM);
+        # parcels without a p-value become NaN and are not kept
+        s_P = np.array([p_P.get(int(lid), np.nan) for lid in all_labels], float)
+        s_WM = np.array([p_WM.get(int(lid), np.nan) for lid in all_labels], float)
+    else:
+        s_P, s_WM = q_P, q_WM
+    keep_mask = (s_P < q_alpha) & (s_WM < q_alpha)
     keep_dict = {int(lid): bool(k) for lid, k in zip(all_labels, keep_mask)}
 
     return tradeoff_by_label, keep_dict, t_index_name
@@ -956,7 +973,8 @@ def plot_pg_scatter(x, y, rho, p, n_sur, out_png, xlabel, ylabel, groups=None):
         coef = np.polyfit(x, y, 1)
         xfit = np.linspace(x.min(), x.max(), 100)
         ax.plot(xfit, np.polyval(coef, xfit), linestyle="--", linewidth=2, color="black")
-    p_txt = f"p < {1 / n_sur:g}" if p == 0 else f"p = {p:.3f}"
+    # p == 0: no surrogate reached |rho| -> bounded by 1 / n_sur; 0 < p < .001 would round to "p = 0.000"
+    p_txt = f"p < {1 / n_sur:g}" if p == 0 else ("p < 0.001" if p < 0.001 else f"p = {p:.3f}")
     ax.text(0.03, 0.03, f"Spearman ρ = {rho:.2f}\nBrainSMASH {p_txt}", transform=ax.transAxes,
             ha="left", va="bottom", fontsize=12,
             bbox=dict(facecolor="white", edgecolor="none", alpha=0.9))
@@ -1116,19 +1134,28 @@ def main():
     # Input: 0 = 10-sample betas (decoding_summary/, condition_decoding.py)
     #        1 = run-wise betas  (decoding_summary_runwise/, condition_decoding_runwise.py);
     #            outputs get the suffix "_runwise"
-    global SFX
-    runwise = int(float(input("decoding input? 0:10-sample 1:run-wise\n> ").strip()))
-    summary_dir = "decoding_summary_runwise" if runwise == 1 else "decoding_summary"
-    SFX = "_runwise" if runwise == 1 else ""
+    #        2 = run-wise betas, WM = last 5 s of maintenance (decoding_summary_runwise_WMlate/,
+    #            condition_decoding_runwise.py with "WM window" 1); outputs get the suffix "_runwise_WMlate"
+    global SFX, MASK_STAT
+    runwise =int(float(input("decoding input? 0:10-sample 1:run-wise 2:run-wise WM late\n> ").strip()))
+    if runwise == 2:
+        summary_dir, SFX = "decoding_summary_runwise_WMlate", "_runwise_WMlate"
+    elif runwise == 1:
+        summary_dir, SFX = "decoding_summary_runwise", "_runwise"
+    else:
+        summary_dir, SFX = "decoding_summary", ""
     if index == 3 and not pd.read_csv(subject_csv_path(summary_dir, "bigROI", IDS[0], EXCLUDE)).columns.str.startswith("XOR2_").any():
         raise ValueError("index 3 (diff2) needs the XOR2 / CCGP2 null columns (condition_decoding.py or condition_decoding_runwise.py output)")
 
     # ROI mask: 1 = keep ROIs / parcels whose face-vs-scene decoding has q < Q_ALPHA_MASK in both P and WM
-    # (default); 0 = keep all
-    mask_on = int(float(input("ROI mask? 1:on (face/scene in P and WM, q < 0.05) 0:off\n> ").strip()))
+    # (default); 2 = same with uncorrected p < Q_ALPHA_MASK (supplementary GLMsingle figure); 0 = keep all
+    mask_on = int(float(input("ROI mask? 1:on (face/scene in P and WM, q < 0.05) 2:on (uncorrected p < 0.05) 0:off\n> ").strip()))
     if mask_on == 0:
         Q_ALPHA_MASK = np.inf     # FDR q can equal 1.0, so 1.0 would not keep every ROI
         SFX += "_nomask"
+    elif mask_on == 2:
+        MASK_STAT = "p"
+        SFX += "_p05"
 
     out_dir = "final_output"
     ensure_dir(out_dir)
