@@ -136,7 +136,7 @@ run analysis/main/angle_bootstrap.py, then run analysis/main/angle_figure.py
 
 ### 2. decoding
 To reproduce Figure 3, S5 and S6,
-run analysis/main/condition_decoding.py, then run analysis/main/condition_decoding_figure.py
+run analysis/main/condition_decoding.py, then run analysis/main/decoding_figure.py
 
 ### 3. tradeoff
 To reproduce Figure 4 and S7,

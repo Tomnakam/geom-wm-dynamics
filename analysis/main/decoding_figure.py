@@ -265,8 +265,9 @@ def compute_decoding_roi_stats_z(dfs, roi_names_local, outdir,
     For Feature / CCGP / XOR z-values, compute ROI-wise stats
     (same scheme as angle_stats) and save them as CSV.
 
-    Outputs:
-      decoding_stats_feature.csv
+    Outputs (the measures and tests of Figure 3: face vs scene in P and in WM, CCGP2, XOR2):
+      decoding_stats_feature_P.csv
+      decoding_stats_feature_WM.csv
       decoding_stats_ccgp.csv
       decoding_stats_xor.csv
     """
@@ -274,9 +275,10 @@ def compute_decoding_roi_stats_z(dfs, roi_names_local, outdir,
         return np.vstack([df[colname].to_numpy(dtype=float) for df in dfs])
 
     configs = [
-        ("Feature_Decoding_zval",        "decoding_stats_feature.csv"),
-        ("CCGP_Feature_Decoding_zval",   "decoding_stats_ccgp.csv"),
-        ("XOR_Decoding_zval",            "decoding_stats_xor.csv"),
+        ("Feature_Decoding_zval(P)",     "decoding_stats_feature_P.csv"),
+        ("Feature_Decoding_zval(WM)",    "decoding_stats_feature_WM.csv"),
+        ("CCGP2_Feature_Decoding_zval",  "decoding_stats_ccgp.csv"),
+        ("XOR2_Decoding_zval",           "decoding_stats_xor.csv"),
     ]
 
     for colname, fname in configs:
@@ -300,9 +302,20 @@ outdir.mkdir(parents=True, exist_ok=True)
 # Input: 0 = 10-sample betas (decoding_summary/, condition_decoding.py)
 #        1 = run-wise betas  (decoding_summary_runwise/, condition_decoding_runwise.py);
 #            outputs get the suffix "_runwise"
-runwise = int(float(input("decoding input? 0:10-sample 1:run-wise ")))
-summary_dir = "decoding_summary_runwise" if runwise == 1 else "decoding_summary"
-SFX = "_runwise" if runwise == 1 else ""
+#        2 = run-wise betas, WM = last 5 s of maintenance (decoding_summary_runwise_WMlate/,
+#            condition_decoding_runwise.py with "WM window" 1); outputs get the suffix "_runwise_WMlate"
+#        3 = scene subcategories, single-trial LSA betas (decoding_summary_subcategory_LSA/,
+#            subcategory_decoding_LSA.py; the "pairmean" rows); outputs get the suffix "_subcategory_LSA"
+runwise = int(float(input("decoding input? 0:10-sample 1:run-wise 2:run-wise WM late 3:scene subcategory (LSA) ")))
+SUBCAT = runwise == 3
+if SUBCAT:
+    summary_dir, SFX = "decoding_summary_subcategory_LSA", "_subcategory_LSA"
+elif runwise == 2:
+    summary_dir, SFX = "decoding_summary_runwise_WMlate", "_runwise_WMlate"
+elif runwise == 1:
+    summary_dir, SFX = "decoding_summary_runwise", "_runwise"
+else:
+    summary_dir, SFX = "decoding_summary", ""
 
 # =========================
 # Load data (plot always uses accuracy)
@@ -313,11 +326,28 @@ SFX = "_runwise" if runwise == 1 else ""
 #     summary_{out_tag}_{subID}.csv           (otherwise)
 #
 # Set out_tag here to whatever you used when saving.
-out_tag = "bigROI"  # <-- change as needed (e.g., "smallROI", "atlasBIG")
+out_tag = "subcategory_bigROI" if SUBCAT else "bigROI"  # <-- change as needed (e.g., "smallROI", "atlasBIG")
 
 dfs = load_subject_dfs(ids, exclude, out_tag=out_tag, base_dir=summary_dir)
 
-all_array, all_pvals_array, mean_values = stack_arrays(dfs, acc_columns, pval_columns)
+if SUBCAT:
+    # Keep the scene "pairmean" rows (the six pairwise decodings averaged, nulls averaged permutation by permutation)
+    # and rename the columns to the names used below. The CCGP2 / XOR2 null means are already averaged over the two
+    # one-phase nulls, so both halves get the same value (their mean below is then that value).
+    rename = {"CCGP": "CCGP_Feature_Decoding_Accuracy", "CCGP2_p": "CCGP2_Feature_Decoding_pval",
+              "CCGP2_z": "CCGP2_Feature_Decoding_zval",
+              "XOR": "XOR_Decoding_Accuracy", "XOR2_p": "XOR2_Decoding_pval", "XOR2_z": "XOR2_Decoding_zval"}
+    for ph in ("P", "WM"):
+        rename.update({ph: f"Feature_Decoding_Accuracy({ph})", f"{ph}_p": f"Feature_Decoding_pval({ph})",
+                       f"{ph}_z": f"Feature_Decoding_zval({ph})", f"{ph}_nullmean": f"Feature_Decoding_nullmean({ph})"})
+    sub_dfs = []
+    for df in dfs:
+        d = df[(df["content"] == "Scene") & (df["axis"] == "pairmean")].reset_index(drop=True).rename(columns=rename)
+        assert len(d) == n_roi, f"expected {n_roi} pairmean rows, got {len(d)}"
+        d["CCGP2_nullmeanPtoWM"] = d["CCGP2_nullmeanWMtoP"] = d["CCGP2_nullmean"]
+        d["XOR2_nullmeanPshuffle"] = d["XOR2_nullmeanWMshuffle"] = d["XOR2_nullmean"]
+        sub_dfs.append(d)
+    dfs = sub_dfs
 
 # =========================
 # Angle-style ROI stats for Feature / CCGP / XOR (z-values)
@@ -326,156 +356,160 @@ compute_decoding_roi_stats_z(dfs, roi_names, outdir)
 
 print("\n[Saved decoding_stats_feature_z.csv, decoding_stats_ccgp_z.csv, decoding_stats_xor_z.csv]")
 
-# =========================
-# Figure A: Feature / CCGP / XOR + ratio
-# =========================
-bar_cols = [0, 1, 2]
-bar_labels = ['Face vs Scene', 'CCGP', 'XOR']
-bar_colors = ['skyblue', 'deepskyblue', 'mediumpurple']
-width = 0.25
-N = len(bar_cols)
-
-subj_mask = subject_level_fdr_mask(all_pvals_array, bar_cols, alpha=0.05)
-
-if USE_ZVAL:
-    p_feat, q_feat, t_feat, rej_feat = group_one_sample_test(
-        dfs, roi_names, value_col="Feature_Decoding_zval",
-        chance=CHANCE["Feature"], use_zval=True, alpha=0.05
-    )
-    p_ccgp, q_ccgp, t_ccgp, rej_ccgp = group_one_sample_test(
-        dfs, roi_names, value_col="CCGP_Feature_Decoding_zval",
-        chance=CHANCE["CCGP"], use_zval=True, alpha=0.05
-    )
-    p_xor, q_xor, t_xor, rej_xor = group_one_sample_test(
-        dfs, roi_names, value_col="XOR_Decoding_zval",
-        chance=CHANCE["XOR"], use_zval=True, alpha=0.05
-    )
-else:
-    p_feat, q_feat, t_feat, rej_feat = group_one_sample_test(
-        dfs, roi_names, value_col="Feature_Decoding_Accuracy",
-        chance=CHANCE["Feature"], use_zval=False, alpha=0.05
-    )
-    p_ccgp, q_ccgp, t_ccgp, rej_ccgp = group_one_sample_test(
-        dfs, roi_names, value_col="CCGP_Feature_Decoding_Accuracy",
-        chance=CHANCE["CCGP"], use_zval=False, alpha=0.05
-    )
-    p_xor, q_xor, t_xor, rej_xor = group_one_sample_test(
-        dfs, roi_names, value_col="XOR_Decoding_Accuracy",
-        chance=CHANCE["XOR"], use_zval=False, alpha=0.05
-    )
-
-print_sig_rois(f"Group-level one-sample test: Feature ({'z' if USE_ZVAL else 'acc(logit)'}; one-tailed)", roi_names,
-               p_feat, q_feat, t_feat, rej_feat)
-print_sig_rois(f"Group-level one-sample test: CCGP ({'z' if USE_ZVAL else 'acc(logit)'}; one-tailed)", roi_names,
-               p_ccgp, q_ccgp, t_ccgp, rej_ccgp)
-print_sig_rois(f"Group-level one-sample test: XOR ({'z' if USE_ZVAL else 'acc(logit)'}; one-tailed)", roi_names,
-               p_xor, q_xor, t_xor, rej_xor)
-
-qvals_group = np.vstack([q_feat, q_ccgp, q_xor]).T
-
-acc_cols_needed = [
-    'CCGP_Feature_Decoding_Accuracy',
-    'Feature_Decoding_Accuracy(P)',
-    'Feature_Decoding_Accuracy(WM)',
-]
-acc_arrays = np.array([df[acc_cols_needed].values for df in dfs])
-ccgp_feature = acc_arrays[:, :, 0]
-feature_P = acc_arrays[:, :, 1]
-feature_WM = acc_arrays[:, :, 2]
-feature_mean = (feature_P + feature_WM) / 2.0
-ccgp_feature_ratio = ccgp_feature / feature_mean
-
-ccgp_feature_ratio[:, ~rej_feat] = np.nan
-mean_ratio = np.nanmean(ccgp_feature_ratio, axis=0)
-sem_ratio = np.nanstd(ccgp_feature_ratio, axis=0, ddof=1) / np.sqrt(n_subjects)
-
 n_pilot = 4
 subj_colors = ['black' if s < n_pilot else 'dimgray' for s in range(n_subjects)]
 
-fig, (ax1, ax2) = plt.subplots(
-    2, 1, figsize=(18, 8.5), sharex=True,
-    gridspec_kw={'height_ratios': [3.1, 1.4], 'hspace': 0.10}
-)
+# =========================
+# Figure A: Feature / CCGP / XOR + ratio (not for the scene subcategories: needs the ordinary-null columns)
+# =========================
+if not SUBCAT:
+    all_array, all_pvals_array, mean_values = stack_arrays(dfs, acc_columns, pval_columns)
 
-for j, col in enumerate(bar_cols):
-    offset = (j - (N - 1) / 2) * width
+    bar_cols = [0, 1, 2]
+    bar_labels = ['Face vs Scene', 'CCGP', 'XOR']
+    bar_colors = ['skyblue', 'deepskyblue', 'mediumpurple']
+    width = 0.25
+    N = len(bar_cols)
 
-    ax1.bar(
-        x + offset, mean_values[:, col], width,
-        label=bar_labels[j], color=bar_colors[j],
-        edgecolor='black', linewidth=0.5
+    subj_mask = subject_level_fdr_mask(all_pvals_array, bar_cols, alpha=0.05)
+
+    if USE_ZVAL:
+        p_feat, q_feat, t_feat, rej_feat = group_one_sample_test(
+            dfs, roi_names, value_col="Feature_Decoding_zval",
+            chance=CHANCE["Feature"], use_zval=True, alpha=0.05
+        )
+        p_ccgp, q_ccgp, t_ccgp, rej_ccgp = group_one_sample_test(
+            dfs, roi_names, value_col="CCGP_Feature_Decoding_zval",
+            chance=CHANCE["CCGP"], use_zval=True, alpha=0.05
+        )
+        p_xor, q_xor, t_xor, rej_xor = group_one_sample_test(
+            dfs, roi_names, value_col="XOR_Decoding_zval",
+            chance=CHANCE["XOR"], use_zval=True, alpha=0.05
+        )
+    else:
+        p_feat, q_feat, t_feat, rej_feat = group_one_sample_test(
+            dfs, roi_names, value_col="Feature_Decoding_Accuracy",
+            chance=CHANCE["Feature"], use_zval=False, alpha=0.05
+        )
+        p_ccgp, q_ccgp, t_ccgp, rej_ccgp = group_one_sample_test(
+            dfs, roi_names, value_col="CCGP_Feature_Decoding_Accuracy",
+            chance=CHANCE["CCGP"], use_zval=False, alpha=0.05
+        )
+        p_xor, q_xor, t_xor, rej_xor = group_one_sample_test(
+            dfs, roi_names, value_col="XOR_Decoding_Accuracy",
+            chance=CHANCE["XOR"], use_zval=False, alpha=0.05
+        )
+
+    print_sig_rois(f"Group-level one-sample test: Feature ({'z' if USE_ZVAL else 'acc(logit)'}; one-tailed)", roi_names,
+                   p_feat, q_feat, t_feat, rej_feat)
+    print_sig_rois(f"Group-level one-sample test: CCGP ({'z' if USE_ZVAL else 'acc(logit)'}; one-tailed)", roi_names,
+                   p_ccgp, q_ccgp, t_ccgp, rej_ccgp)
+    print_sig_rois(f"Group-level one-sample test: XOR ({'z' if USE_ZVAL else 'acc(logit)'}; one-tailed)", roi_names,
+                   p_xor, q_xor, t_xor, rej_xor)
+
+    qvals_group = np.vstack([q_feat, q_ccgp, q_xor]).T
+
+    acc_cols_needed = [
+        'CCGP_Feature_Decoding_Accuracy',
+        'Feature_Decoding_Accuracy(P)',
+        'Feature_Decoding_Accuracy(WM)',
+    ]
+    acc_arrays = np.array([df[acc_cols_needed].values for df in dfs])
+    ccgp_feature = acc_arrays[:, :, 0]
+    feature_P = acc_arrays[:, :, 1]
+    feature_WM = acc_arrays[:, :, 2]
+    feature_mean = (feature_P + feature_WM) / 2.0
+    ccgp_feature_ratio = ccgp_feature / feature_mean
+
+    ccgp_feature_ratio[:, ~rej_feat] = np.nan
+    mean_ratio = np.nanmean(ccgp_feature_ratio, axis=0)
+    sem_ratio = np.nanstd(ccgp_feature_ratio, axis=0, ddof=1) / np.sqrt(n_subjects)
+
+
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(18, 8.5), sharex=True,
+        gridspec_kw={'height_ratios': [3.1, 1.4], 'hspace': 0.10}
     )
 
-    for s, marker in enumerate(markers_subjects[:n_subjects]):
-        c = subj_colors[s]
-        for r in range(n_roi):
-            px = x[r] + offset
-            py = all_array[s, r, col]
-            if subj_mask[r, j, s]:
-                ax1.scatter(px, py, facecolors=c, edgecolors=c,
-                            marker=marker, s=35, linewidth=0.8, alpha=0.85, zorder=5)
-            else:
-                ax1.scatter(px, py, facecolors='none', edgecolors=c,
-                            marker=marker, s=35, linewidth=1.5, alpha=0.85, zorder=5)
+    for j, col in enumerate(bar_cols):
+        offset = (j - (N - 1) / 2) * width
 
-ax1.set_ylabel('Decoding accuracy', fontsize=20)
-ax1.axhline(0.5, linestyle='--', color='gray', linewidth=1.5)
-ax1.set_ylim(0.4, 0.9)
-yt = np.round(np.arange(0.4, 0.91, 0.1), 1)
-ax1.set_yticks(yt)
-ax1.set_yticklabels([f"{t:.1f}" for t in yt], fontsize=16)
-ax1.grid(True, linestyle='--', alpha=0.5)
+        ax1.bar(
+            x + offset, mean_values[:, col], width,
+            label=bar_labels[j], color=bar_colors[j],
+            edgecolor='black', linewidth=0.5
+        )
 
-ymin, ymax = ax1.get_ylim()
-star_margin = (ymax - ymin) * 0.025
-star_base = ymax + star_margin * 0.8
-star_step = star_margin * 0.9
-for r in range(n_roi):
-    for j in range(3):
-        stars = q_to_stars(qvals_group[r, j])
-        if stars:
-            ax1.text(x[r], star_base + j * star_step, stars,
-                     ha='center', va='bottom', fontsize=20,
-                     color=bar_colors[j], clip_on=False)
+        for s, marker in enumerate(markers_subjects[:n_subjects]):
+            c = subj_colors[s]
+            for r in range(n_roi):
+                px = x[r] + offset
+                py = all_array[s, r, col]
+                if subj_mask[r, j, s]:
+                    ax1.scatter(px, py, facecolors=c, edgecolors=c,
+                                marker=marker, s=35, linewidth=0.8, alpha=0.85, zorder=5)
+                else:
+                    ax1.scatter(px, py, facecolors='none', edgecolors=c,
+                                marker=marker, s=35, linewidth=1.5, alpha=0.85, zorder=5)
 
-filled = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
-                       markersize=8, label='Significant')
-outline = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
-                        markersize=8, markerfacecolor='none', label='Not significant')
-handles, labels_ = ax1.get_legend_handles_labels()
-handles += [filled, outline]
-ax1.legend(handles, labels_, loc='upper right',
-           frameon=True, fontsize=15, facecolor='white',
-           framealpha=0.8, edgecolor='gray', borderaxespad=0.8)
+    ax1.set_ylabel('Decoding accuracy', fontsize=20)
+    ax1.axhline(0.5, linestyle='--', color='gray', linewidth=1.5)
+    ax1.set_ylim(0.4, 0.9)
+    yt = np.round(np.arange(0.4, 0.91, 0.1), 1)
+    ax1.set_yticks(yt)
+    ax1.set_yticklabels([f"{t:.1f}" for t in yt], fontsize=16)
+    ax1.grid(True, linestyle='--', alpha=0.5)
 
-bars = ax2.bar(x, mean_ratio, color='gray', width=0.50, edgecolor='black', linewidth=0.5)
+    ymin, ymax = ax1.get_ylim()
+    star_margin = (ymax - ymin) * 0.025
+    star_base = ymax + star_margin * 0.8
+    star_step = star_margin * 0.9
+    for r in range(n_roi):
+        for j in range(3):
+            stars = q_to_stars(qvals_group[r, j])
+            if stars:
+                ax1.text(x[r], star_base + j * star_step, stars,
+                         ha='center', va='bottom', fontsize=20,
+                         color=bar_colors[j], clip_on=False)
 
-for s in range(n_subjects):
-    marker = markers_subjects[s % len(markers_subjects)]
-    ax2.scatter(x, ccgp_feature_ratio[s], color='black', marker=marker, s=18, alpha=0.8)
+    filled = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
+                           markersize=8, label='Significant')
+    outline = mlines.Line2D([], [], color='black', marker='o', linestyle='None',
+                            markersize=8, markerfacecolor='none', label='Not significant')
+    handles, labels_ = ax1.get_legend_handles_labels()
+    handles += [filled, outline]
+    ax1.legend(handles, labels_, loc='upper right',
+               frameon=True, fontsize=15, facecolor='white',
+               framealpha=0.8, edgecolor='gray', borderaxespad=0.8)
 
-for r, bar in enumerate(bars):
-    if not rej_feat[r]:
-        ax2.text(bar.get_x() + bar.get_width() / 2, 0.6, 'N/A',
-                 ha='center', va='bottom', fontsize=18, color='black')
+    bars = ax2.bar(x, mean_ratio, color='gray', width=0.50, edgecolor='black', linewidth=0.5)
 
-ax2.set_ylabel('Cross-decoding ratio', fontsize=20)
-ax2.axhline(1, linestyle='--', color='gray', alpha=0.8)
-ax2.set_ylim(0.4, 1.2)
-yt2 = np.round(np.arange(0.4, 1.21, 0.1), 1)
-ax2.set_yticks(yt2)
-ax2.set_yticklabels([f"{t:.1f}" for t in yt2], fontsize=16)
-ax2.grid(True, linestyle='--', alpha=0.5)
+    for s in range(n_subjects):
+        marker = markers_subjects[s % len(markers_subjects)]
+        ax2.scatter(x, ccgp_feature_ratio[s], color='black', marker=marker, s=18, alpha=0.8)
 
-ax2.set_xticks(x)
-ax2.set_xticklabels(roi_names, rotation=45, ha='right', fontsize=16)
+    for r, bar in enumerate(bars):
+        if not rej_feat[r]:
+            ax2.text(bar.get_x() + bar.get_width() / 2, 0.6, 'N/A',
+                     ha='center', va='bottom', fontsize=18, color='black')
 
-ax1.margins(x=0.01)
-ax2.margins(x=0.0)
-fig.subplots_adjust(top=0.90, bottom=0.12, hspace=0.1)
+    ax2.set_ylabel('Cross-decoding ratio', fontsize=20)
+    ax2.axhline(1, linestyle='--', color='gray', alpha=0.8)
+    ax2.set_ylim(0.4, 1.2)
+    yt2 = np.round(np.arange(0.4, 1.21, 0.1), 1)
+    ax2.set_yticks(yt2)
+    ax2.set_yticklabels([f"{t:.1f}" for t in yt2], fontsize=16)
+    ax2.grid(True, linestyle='--', alpha=0.5)
 
-plt.savefig(outdir / f"figure_decoding_main{SFX}.png", dpi=300, bbox_inches="tight")
-plt.close(fig)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(roi_names, rotation=45, ha='right', fontsize=16)
+
+    ax1.margins(x=0.01)
+    ax2.margins(x=0.0)
+    fig.subplots_adjust(top=0.90, bottom=0.12, hspace=0.1)
+
+    plt.savefig(outdir / f"figure_decoding_main{SFX}.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
 # =========================
 # Figure B: two-row bar plot (needs the XOR2 / CCGP2 columns, written by both condition_decoding.py and
@@ -493,10 +527,11 @@ if has_null2:
         return np.array([pd.to_numeric(df[name], errors="coerce").to_numpy(float) for df in dfs])
 
     # label, accuracy column, p column (subject level), z column (group test), null mean (subjects x ROI), colour
+    feat_label = "Scene subcategory" if SUBCAT else "Face vs Scene"
     two_row_bars = [
-        ("Face vs Scene (P)", "Feature_Decoding_Accuracy(P)", "Feature_Decoding_pval(P)", "Feature_Decoding_zval(P)",
+        (f"{feat_label} (Encoding)", "Feature_Decoding_Accuracy(P)", "Feature_Decoding_pval(P)", "Feature_Decoding_zval(P)",
          _col("Feature_Decoding_nullmean(P)"), "#b7dfae"),
-        ("Face vs Scene (WM)", "Feature_Decoding_Accuracy(WM)", "Feature_Decoding_pval(WM)", "Feature_Decoding_zval(WM)",
+        (f"{feat_label} (Maintenance)", "Feature_Decoding_Accuracy(WM)", "Feature_Decoding_pval(WM)", "Feature_Decoding_zval(WM)",
          _col("Feature_Decoding_nullmean(WM)"), "#5fa35a"),
         ("CCGP", "CCGP_Feature_Decoding_Accuracy", "CCGP2_Feature_Decoding_pval", "CCGP2_Feature_Decoding_zval",
          (_col("CCGP2_nullmeanPtoWM") + _col("CCGP2_nullmeanWMtoP")) / 2, plt.cm.coolwarm(0.15)),
@@ -554,7 +589,9 @@ if has_null2:
             if not centered:      # bars fill the panel from the bottom: legend outside on the right
                 ax.legend(loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=14)
             elif ax is axes[0]:   # top panel: two rows in the empty space below 0 on the left
-                ax.legend(loc="lower left", **box)
+                # (upper left for the scene subcategories and WM late: their maintenance markers fall below 0 on
+                # the left; WM late has the top raised to 0.7 for it)
+                ax.legend(loc="upper left" if (SUBCAT or runwise == 2) else "lower left", **box)
             else:                 # bottom panel: one row at the top left (the lower left holds CCGP markers)
                 ax.legend(loc="upper left", ncol=2, **box)
         axes[1].set_xticks(x)
@@ -563,7 +600,8 @@ if has_null2:
         fig.savefig(outfile, dpi=300)
         plt.close(fig)
 
-    plot_two_row(False, (0.3, 1.0), "Decoding accuracy", 0.042,
+    # WM late (input 2) reaches 1.0 / 0.505 / 0.329: wider y ranges there only
+    plot_two_row(False, (0.3, 1.05) if runwise == 2 else (0.3, 1.0), "Decoding accuracy", 0.042,
                  outdir / f"figure_decoding_main_no_ratio{SFX}.png")
 
 # =========================
@@ -571,29 +609,32 @@ if has_null2:
 #   Face vs Scene (P / WM): ordinary null of each; CCGP: CCGP2 null; XOR: XOR2 null.
 # =========================
 if has_null2:
-    plot_two_row(True, (-0.15, 0.5), "Accuracy − null", 0.040,
-                 outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png", ylim_bottom=(-0.15, 0.3))
+    plot_two_row(True, (-0.15, 0.7) if runwise == 2 else (-0.15, 0.5), "Accuracy − null", 0.040,
+                 outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png",
+                 ylim_bottom=(-0.15, 0.4) if runwise == 2 else (-0.15, 0.3))
 
 # =========================
 # Figure 2/3: Task summary & Feature(P/WM) summary
 # =========================
 plot_configs = [
-    {
-        "name": "Task",
-        "cols": [3, 4],
-        "labels": ["Perception vs Working Memory", "CCGP (Perception vs Working Memory)"],
-        "colors": ["lightgray", "dimgray"],
-        "outfile": outdir / f"figure_decoding_supple_task{SFX}.png",
-        "chance": CHANCE["Task"]
-    },
-    {
-        "name": "Feature(P/WM)",
-        "cols": [5, 6],
-        "labels": ["Face vs. Scene decoding (Encoding only)", "Face vs. Scene decoding (Maintenance only)"],
-        "colors": ["lightgray", "dimgray"],
-        "outfile": outdir / f"figure_decoding_supple_feature_separate{SFX}.png",
-        "chance": CHANCE["Feature"]
-    }
+    # Task (P vs WM) summary: not used in the paper
+    # {
+    #     "name": "Task",
+    #     "cols": [3, 4],
+    #     "labels": ["Perception vs Working Memory", "CCGP (Perception vs Working Memory)"],
+    #     "colors": ["lightgray", "dimgray"],
+    #     "outfile": outdir / f"figure_decoding_supple_task{SFX}.png",
+    #     "chance": CHANCE["Task"]
+    # },
+    # Face vs Scene (P / WM) is already the top panel of figure_decoding_main_no_ratio(_mean_centered)
+    # {
+    #     "name": "Feature(P/WM)",
+    #     "cols": [5, 6],
+    #     "labels": ["Face vs. Scene decoding (Encoding only)", "Face vs. Scene decoding (Maintenance only)"],
+    #     "colors": ["lightgray", "dimgray"],
+    #     "outfile": outdir / f"figure_decoding_supple_feature_separate{SFX}.png",
+    #     "chance": CHANCE["Feature"]
+    # }
 ]
 
 for cfg in plot_configs:
