@@ -51,7 +51,7 @@ def stars_from_p(p):
     if not np.isfinite(p):
         return ""
     if p < 1e-4:
-        return "***"
+        return "****"   # as q_to_stars in decoding_figure.py (Figure 3)
     elif p < 1e-3:
         return "***"
     elif p < 1e-2:
@@ -63,10 +63,10 @@ def stars_from_p(p):
 
 
 def draw_table_for_csv(in_csv, out_png,
-                       fig_w=12, fig_h=10,
-                       top_y=0.95, dy=0.03):
+                       fig_w=12, row_in=0.30, mean_label="Mean z"):
     """
     Read CSV and render statistical summary as a table-style figure.
+    The figure height follows the number of rows (row_in inches per row, plus header and margins).
     """
 
     if not os.path.exists(in_csv):
@@ -75,6 +75,8 @@ def draw_table_for_csv(in_csv, out_png,
 
     df = pd.read_csv(in_csv)
     n_rows = df.shape[0]
+    fig_h = row_in * (n_rows + 2)
+    top_y, dy = 1 - row_in / fig_h, row_in / fig_h
 
     fig, ax = plt.subplots(figsize=(fig_w, fig_h))
     ax.set_xlim(0, 1)
@@ -96,7 +98,7 @@ def draw_table_for_csv(in_csv, out_png,
 
     # header text
     ax.text(x_roi, top_y, "ROI", ha="left", va="center", fontsize=15, weight="bold")
-    ax.text(x_mean, top_y, "Mean z", ha="center", va="center", fontsize=15, weight="bold")
+    ax.text(x_mean, top_y, mean_label, ha="center", va="center", fontsize=15, weight="bold")
     ax.text(x_ci,  top_y, "95% CI", ha="center", va="center", fontsize=15, weight="bold")
     ax.text(x_dz,  top_y, "Cohen's dz", ha="center", va="center", fontsize=15, weight="bold")
     ax.text(x_t,   top_y, "t", ha="center", va="center", fontsize=15, weight="bold")
@@ -150,20 +152,29 @@ def draw_table_for_csv(in_csv, out_png,
 
 
 if __name__ == "__main__":
-    # input/output pairs
+    # input, output, header of the mean column
     pairs = [
+        # angle above the noise floor in degrees (angle_figure.py, group test 2): Table 1
+        ("final_output/angle_stats_deg.csv",
+         "final_output/figure_angle_table_deg.png", "Mean angle"),
+
+        # bootstrap z of the angle (angle_figure.py, group test 1; pre-registered test)
         ("final_output/angle_stats.csv",
-         "final_output/figure_angle_table.png"),
+         "final_output/figure_angle_table.png", "Mean z"),
 
-        ("final_output/decoding_stats_feature.csv",
-         "final_output/figure_feature_table.png"),
+        # decoding: run-wise betas, the measures of Figure 3 (decoding_figure.py with input 1)
+        ("final_output/decoding_stats_feature_P_runwise.csv",
+         "final_output/figure_feature_P_table_runwise.png", "Mean z"),
 
-        ("final_output/decoding_stats_ccgp.csv",
-         "final_output/figure_ccgp_table.png"),
+        ("final_output/decoding_stats_feature_WM_runwise.csv",
+         "final_output/figure_feature_WM_table_runwise.png", "Mean z"),
 
-        ("final_output/decoding_stats_xor.csv",
-         "final_output/figure_xor_table.png"),
+        ("final_output/decoding_stats_ccgp_runwise.csv",
+         "final_output/figure_ccgp_table_runwise.png", "Mean z"),
+
+        ("final_output/decoding_stats_xor_runwise.csv",
+         "final_output/figure_xor_table_runwise.png", "Mean z"),
     ]
 
-    for in_csv, out_png in pairs:
-        draw_table_for_csv(in_csv, out_png)
+    for in_csv, out_png, mean_label in pairs:
+        draw_table_for_csv(in_csv, out_png, mean_label=mean_label)
