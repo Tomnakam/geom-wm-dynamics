@@ -90,7 +90,12 @@ def star_from_q(q: float) -> str:
 # =========================
 # Main
 # =========================
-def main():
+def main(in_dir=IN_DIR, ax=None, out_name="figure_test-retest.png"):
+    """Bar plot of the split-half reliabilities in in_dir (22 ROIs, Encoding and Maintenance).
+
+    ax: draw into this axes and return the legend handles (no legend, no save);
+    None: own figure with legend, saved as OUT_DIR / out_name.
+    """
     n_roi = len(ROI_NAMES)
     n_sub = len(SUBJECT_IDS)
 
@@ -99,11 +104,11 @@ def main():
 
     for s_idx, subid in enumerate(SUBJECT_IDS):
         if (EXCLUDE == 1) and (subid in (2, 5)):
-            path_p = IN_DIR / f"CorrP_{subid}_exclude.pkl"
-            path_wm = IN_DIR / f"CorrWM_{subid}_exclude.pkl"
+            path_p = in_dir / f"CorrP_{subid}_exclude.pkl"
+            path_wm = in_dir / f"CorrWM_{subid}_exclude.pkl"
         else:
-            path_p = IN_DIR / f"CorrP_{subid}.pkl"
-            path_wm = IN_DIR / f"CorrWM_{subid}.pkl"
+            path_p = in_dir / f"CorrP_{subid}.pkl"
+            path_wm = in_dir / f"CorrWM_{subid}.pkl"
 
         corrP = np.asarray(load_pkl(path_p))    # (n_roi, n_perm)
         corrWM = np.asarray(load_pkl(path_wm))  # (n_roi, n_perm)
@@ -137,7 +142,9 @@ def main():
     _, qWM = fdr_bh(pWM, alpha=ALPHA_FDR)
 
     fig_w = max(8, n_roi * 0.6)
-    fig, ax = plt.subplots(figsize=(fig_w, 8))
+    own_fig = ax is None
+    if own_fig:
+        fig, ax = plt.subplots(figsize=(fig_w, 8))
 
     x = np.arange(n_roi)
     offset = 0.18
@@ -201,14 +208,41 @@ def main():
         Patch(facecolor="#F58518", alpha=0.8, label="Face vs. Scene (Encoding)"),
         Patch(facecolor="#4C78A8", alpha=0.8, label="Face vs. Scene (Maintenance)"),
     ]
+    if not own_fig:   # panel of pair_figure: legend and saving are done there
+        return legend_elems
     ax.legend(handles=legend_elems, frameon=False, loc="upper left", bbox_to_anchor=(0, 0.2))
 
     fig.tight_layout()
-    outpath = OUT_DIR / "figure_test-retest.png"
+    outpath = OUT_DIR / out_name
+    fig.savefig(outpath, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print("Saved:", outpath.resolve())
+
+
+def pair_figure(out_name="figure_test-retest_single_vs_runwise.png"):
+    """Run-wise (A) and GLMsingle (B) reliabilities, one above the other: shared x-axis (ROI labels
+    once, at the bottom) and y-range, panel letters as in the other figures, legend in B."""
+    fig, axes = plt.subplots(2, 1, figsize=(len(ROI_NAMES) * 0.6, 13), sharex=True, sharey=True)
+    for ax, letter, in_dir in zip(axes, "AB", (Path("test_retest_data"), Path("test_retest_data_single"))):
+        handles = main(in_dir, ax=ax)
+        ax.text(-0.05, 1.05, letter, transform=ax.transAxes, fontsize=18, va="top", ha="left")
+        ax.set_ylabel("Mean correlation\nacross permutations", fontsize=15)
+    axes[0].set_ylim(-0.3, 1.0)
+    axes[0].tick_params(axis="x", labelbottom=False)
+    axes[1].legend(handles=handles, frameon=False, loc="upper right", fontsize=12)
+
+    fig.tight_layout()
+    outpath = OUT_DIR / out_name
     fig.savefig(outpath, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print("Saved:", outpath.resolve())
 
 
 if __name__ == "__main__":
-    main()
+    which = int(input("beta? 0:run-wise GLM 1:GLMsingle 2:both (A run-wise, B GLMsingle) "))
+    if which == 0:
+        main()
+    elif which == 1:
+        main(Path("test_retest_data_single"), out_name="figure_test-retest_single.png")
+    else:
+        pair_figure()
