@@ -223,9 +223,14 @@ def pair_figure(out_name="figure_test-retest_single_vs_runwise.png"):
     """Run-wise (A) and GLMsingle (B) reliabilities, one above the other: shared x-axis (ROI labels
     once, at the bottom) and y-range, panel letters as in the other figures, legend in B."""
     fig, axes = plt.subplots(2, 1, figsize=(len(ROI_NAMES) * 0.6, 13), sharex=True, sharey=True)
-    for ax, letter, in_dir in zip(axes, "AB", (Path("test_retest_data"), Path("test_retest_data_single"))):
+    for ax, letter, in_dir, title in zip(axes, "AB", (Path("test_retest_data"), Path("test_retest_data_single")),
+                                         ("Run-wise beta", "GLMsingle beta")):
         handles = main(in_dir, ax=ax)
-        ax.text(-0.05, 1.05, letter, transform=ax.transAxes, fontsize=18, va="top", ha="left")
+        # panel title above the significance stars; 26 pt letter: same size relative to the figure width
+        # as the "A" of Figure 2 (24 pt on a narrower figure)
+        ax.set_title(title, fontsize=18, loc="left", pad=48)
+        ax.annotate(letter, xy=(0, 1), xycoords="axes fraction", xytext=(-72, 48), textcoords="offset points",
+                    fontsize=26, ha="left", va="baseline")
         ax.set_ylabel("Mean correlation\nacross permutations", fontsize=15)
     axes[0].set_ylim(-0.3, 1.0)
     axes[0].tick_params(axis="x", labelbottom=False)
