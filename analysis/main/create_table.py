@@ -50,9 +50,7 @@ def format_p_or_q(x):
 def stars_from_p(p):
     if not np.isfinite(p):
         return ""
-    if p < 1e-4:
-        return "****"   # as q_to_stars in decoding_figure.py (Figure 3)
-    elif p < 1e-3:
+    if p < 1e-3:   # at most three stars, as q_to_stars in decoding_figure.py (Figure 3)
         return "***"
     elif p < 1e-2:
         return "**"

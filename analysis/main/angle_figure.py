@@ -226,9 +226,7 @@ def roi_stats_combined(z_matrix, roi_names, alpha=0.05, n_boot=10000, ci=95, rng
 def p_to_stars(p):
     if not np.isfinite(p) or p >= 0.05:
         return ""
-    if p < 1e-4:
-        return "****"
-    elif p < 1e-3:
+    if p < 1e-3:   # at most three stars, as in Figure 3
         return "***"
     elif p < 1e-2:
         return "**"
