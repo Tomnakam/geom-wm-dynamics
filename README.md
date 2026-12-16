@@ -83,7 +83,7 @@ To reproduce the preporcessing steps by fMRIPrep, run analysis/preprocessing/run
 You have to put all subjects' fsaverage.gii together under the directory named "fsaverage" to make the following GLM steps work. 
 
 ## GLM
-To obatin betamaps used in angle analysis, run analysis/GLM/surfaceGLM.py. Subject id (1-9) will be asked.
+To obatin betamaps used in angle analysis, run analysis/GLM/surfaceGLM.py. Subject id (1-9) and the WM window will be asked (0: whole maintenance period, used in the main analyses; 1: last 5 s of maintenance only, written to runwise_beta_WMlate).
 To obtain betamaps used in decoding, run analysis/GLM/surfaceGLMsingle.py. Subject id (1-9) and session id (1-4) will be asked.
 
 ## Betamaps
@@ -92,6 +92,7 @@ After downloading, place the files in the following directories:
 
 ```
 analysis/main/runwise_beta
+analysis/main/runwise_beta_WMlate
 analysis/main/single_beta
 ```
 These directories are required for the subsequent analyses.
