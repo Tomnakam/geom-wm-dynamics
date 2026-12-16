@@ -221,6 +221,15 @@ def fit_predict(X_train, Y_train, X_tests, use_gpu=0):
             pred[:, c] = clf.predict(X)
     return preds
 
+def fit_pca(X):
+    """PCA (n_components) fitted on X. If LAPACK gesdd does not converge (seen once with OpenBLAS on
+    float32 data: sub5, SFL, Scene pair34), refit with the covariance eigendecomposition solver, which
+    gave the same components there (|cos| >= 0.999999, scores within float32 rounding)."""
+    try:
+        return PCA(n_components=n_components).fit(X)
+    except np.linalg.LinAlgError:
+        return PCA(n_components=n_components, svd_solver="covariance_eigh").fit(X)
+
 def decode_axis(P, WM, y, run, n_permutations, rng, use_gpu=0):
     """P, WM, CCGP and XOR decoding of one binary axis, with permutation nulls.
 
@@ -243,7 +252,7 @@ def decode_axis(P, WM, y, run, n_permutations, rng, use_gpu=0):
     # Folds depend only on run; P and WM share rows, so the same train/test rows serve both phases
     for train, test in cv.split(P, y, groups=run):
         # Train on P, test on P (P decoding) and on WM (CCGP, P -> WM)
-        pca = PCA(n_components=n_components).fit(P[train])
+        pca = fit_pca(P[train])
         pred_P, pred_PtoWM = fit_predict(pca.transform(P[train]), Y_P[train][:, P_cols],
                                          [pca.transform(P[test]), pca.transform(WM[test])], use_gpu)
         # The P classifier sees only P labels; in columns N+1..2N only WM is shuffled,
@@ -253,7 +262,7 @@ def decode_axis(P, WM, y, run, n_permutations, rng, use_gpu=0):
         pred_PtoWM = np.hstack([pred_PtoWM, np.repeat(pred_PtoWM[:, :1], N, axis=1)])
 
         # Train on WM, test on WM (WM decoding) and on P (CCGP, WM -> P)
-        pca = PCA(n_components=n_components).fit(WM[train])
+        pca = fit_pca(WM[train])
         pred_WM, pred_WMtoP = fit_predict(pca.transform(WM[train]), Y_WM[train][:, WM_cols],
                                           [pca.transform(WM[test]), pca.transform(P[test])], use_gpu)
         # The WM classifier sees only WM labels; in columns 1..N only P is shuffled,
@@ -265,7 +274,7 @@ def decode_axis(P, WM, y, run, n_permutations, rng, use_gpu=0):
         X_train = np.vstack([P[train], WM[train]])
         Y_XOR_train = np.vstack([Y_P[train], 1 - Y_WM[train]])
         Y_XOR_test = np.vstack([Y_P[test], 1 - Y_WM[test]])
-        pca = PCA(n_components=n_components).fit(X_train)
+        pca = fit_pca(X_train)
         (pred_XOR,) = fit_predict(pca.transform(X_train), Y_XOR_train,
                                   [pca.transform(np.vstack([P[test], WM[test]]))], use_gpu)
 
