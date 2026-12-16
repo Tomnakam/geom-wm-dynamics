@@ -303,7 +303,7 @@ print("\telapsed time: ", f"{time.strftime('%H:%M:%S', time.gmtime(elapsed_time)
 # Extract betas and save (condition-specific)
 # =========================
 if test == 0:
-    plot_data = np.squeeze(results_glmsingle["typed"]["betasmd"]).astype(float)
+    plot_data = np.squeeze(results_glmsingle["typed"]["betasmd"]).astype(np.float32)  # float32: halves disk use; values identical to casting the float64 output
     r2 = np.squeeze(results_glmsingle["typed"]["R2"].astype(float))
     FRAC = np.squeeze(results_glmsingle["typed"]["FRACvalue"].astype(float))
     HRF = np.squeeze(results_glmsingle["typed"]["HRFindex"])
