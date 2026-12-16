@@ -74,9 +74,7 @@ zval_columns = [
 def q_to_stars(q: float) -> str:
     if (q is None) or (not np.isfinite(q)) or (q >= 0.05):
         return ""
-    if q < 1e-4:
-        return "****"
-    if q < 1e-3:
+    if q < 1e-3:   # at most three stars, as in the test-retest figure
         return "***"
     if q < 1e-2:
         return "**"
@@ -539,6 +537,7 @@ if has_null2:
          (_col("XOR2_nullmeanPshuffle") + _col("XOR2_nullmeanWMshuffle")) / 2, plt.cm.coolwarm(0.85)),
     ]
 
+    FIG_W = 22 * 0.6   # test-retest figure width (13.2 in), so that the fonts match at the same printed width
     def plot_two_row(centered, ylim, ylabel, star_step, outfile, ylim_bottom=None):
         """centered=False: accuracy (chance line 0.5); True: accuracy minus each subject's null mean (line 0).
         ylim_bottom: y range of the bottom panel if it differs from ylim. The bottom panel is then shortened so that
@@ -546,7 +545,7 @@ if has_null2:
         width_2 = 0.36
         if ylim_bottom is None:
             ylim_bottom = ylim
-            fig, axes = plt.subplots(2, 1, figsize=(20, 11.5), sharex=True, gridspec_kw={"hspace": 0.23})
+            fig, axes = plt.subplots(2, 1, figsize=(FIG_W, 11.5), sharex=True, gridspec_kw={"hspace": 0.23})
             adjust = dict(top=0.94, bottom=0.26)
         else:
             # default geometry in inches: top margin 0.06 * 11.5, bottom margin 0.26 * 11.5, two panels + gap = 0.68 * 11.5
@@ -555,7 +554,7 @@ if has_null2:
             gap = 0.23 * h_top
             h_bot = h_top * (ylim_bottom[1] - ylim_bottom[0]) / (ylim[1] - ylim[0])
             H = m_top + h_top + gap + h_bot + m_bot
-            fig, axes = plt.subplots(2, 1, figsize=(20, H), sharex=True,
+            fig, axes = plt.subplots(2, 1, figsize=(FIG_W, H), sharex=True,
                                      gridspec_kw={"hspace": gap / ((h_top + h_bot) / 2),
                                                   "height_ratios": [h_top, h_bot]})
             adjust = dict(top=1 - m_top / H, bottom=m_bot / H)
@@ -571,33 +570,35 @@ if has_null2:
                     c = subj_colors[s]
                     for r in range(n_roi):
                         ax.scatter(x[r] + offset, vals[s, r], facecolors=c if subj_sig[r, s] else "none",
-                                   edgecolors=c, marker=marker, s=30, linewidth=1.0, alpha=0.85, zorder=5)
+                                   edgecolors=c, marker=marker, s=36, linewidth=1.0, alpha=0.85, zorder=5)
                 q = group_one_sample_test(dfs, roi_names, z_col, use_zval=True)[1]
                 for r in range(n_roi):
                     stars = q_to_stars(q[r])
                     if stars:   # left bar's stars on top
                         ax.text(x[r], ylim_ax[1] + 0.005 + star_step * (n_bar - 1 - j), stars, ha="center",
-                                va="bottom", fontsize=21, color=colr, clip_on=False)
+                                va="bottom", fontsize=22, color=colr, clip_on=False)
             ax.axhline(0.0 if centered else 0.5, linestyle="--", color="gray", linewidth=1.5)
             ax.set_ylim(*ylim_ax)
             ax.set_yticks(np.round(np.arange(-0.1 if centered else ylim_ax[0], ylim_ax[1] + 0.01, 0.1), 1))
-            ax.tick_params(axis="y", labelsize=16)
-            ax.set_ylabel(ylabel, fontsize=18)
+            ax.tick_params(axis="y", labelsize=15)
+            ax.set_ylabel(ylabel, fontsize=15)
             ax.grid(True, linestyle="--", alpha=0.5)
             ax.margins(x=0.01)
-            box = dict(frameon=True, facecolor="white", edgecolor="none", framealpha=0.9, fontsize=14)
+            box = dict(frameon=True, facecolor="white", edgecolor="none", framealpha=0.9, fontsize=12)
             if not centered:      # bars fill the panel from the bottom: legend outside on the right
-                ax.legend(loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=14)
+                ax.legend(loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=12)
             elif ax is axes[0]:   # top panel: two rows in the empty space below 0 on the left
-                # (upper left for the scene subcategories and WM late: their maintenance markers fall below 0 on
-                # the left; WM late has the top raised to 0.7 for it)
-                ax.legend(loc="upper left" if (SUBCAT or runwise == 2) else "lower left", **box)
+                # (upper left for the scene subcategories: their maintenance markers fall below 0 on the left)
+                if not SUBCAT:   # one row at the top left (top raised to 0.55-0.6 for it)
+                    ax.legend(loc="upper left", ncol=2, **box)
+                else:
+                    ax.legend(loc="upper left" if (SUBCAT or runwise == 2) else "lower left", **box)
             else:                 # bottom panel: one row at the top left (the lower left holds CCGP markers)
                 ax.legend(loc="upper left", ncol=2, **box)
         axes[1].set_xticks(x)
         axes[1].set_xticklabels(roi_names, rotation=45, ha="right", fontsize=15)
-        fig.subplots_adjust(left=0.06, right=0.98 if centered else 0.86, **adjust)
-        fig.savefig(outfile, dpi=300)
+        fig.subplots_adjust(left=0.08, right=0.98 if centered else 0.86, **adjust)
+        fig.savefig(outfile, dpi=300, bbox_inches="tight")   # room for the rotated ROI labels at this width
         plt.close(fig)
 
     # WM late (input 2) reaches 1.0 / 0.505 / 0.329: wider y ranges there only
@@ -609,9 +610,12 @@ if has_null2:
 #   Face vs Scene (P / WM): ordinary null of each; CCGP: CCGP2 null; XOR: XOR2 null.
 # =========================
 if has_null2:
-    plot_two_row(True, (-0.15, 0.7) if runwise == 2 else (-0.15, 0.5), "Accuracy − null", 0.040,
+    # top: room for the one-row legend at the top left (10-sample 0.55, run-wise and WM late 0.6;
+    # scene subcategories 0.5, legend in two rows); bottom: WM late reaches 0.33, 0.45 keeps it clear of the legend
+    plot_two_row(True, (-0.15, 0.5) if SUBCAT else (-0.15, 0.55) if runwise == 0 else (-0.15, 0.6),
+                 "Accuracy − null", 0.040,
                  outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png",
-                 ylim_bottom=(-0.15, 0.4) if runwise == 2 else (-0.15, 0.3))
+                 ylim_bottom=(-0.15, 0.45) if runwise == 2 else (-0.15, 0.3))
 
 # =========================
 # Figure 2/3: Task summary & Feature(P/WM) summary
