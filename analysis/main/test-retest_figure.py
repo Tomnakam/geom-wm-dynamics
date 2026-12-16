@@ -150,8 +150,9 @@ def main(in_dir=IN_DIR, ax=None, out_name="figure_test-retest.png"):
     offset = 0.18
     width = 0.30
 
-    ax.bar(x - offset, meanP, width, color="#F58518", alpha=0.8, label="Face vs. Scene (Encoding)")
-    ax.bar(x + offset, meanWM, width, color="#4C78A8", alpha=0.8, label="Face vs. Scene (Maintenance)")
+    COL_P, COL_WM = "#b7dfae", "#5fa35a"   # as Face vs Scene (Encoding / Maintenance) in Figure 3
+    ax.bar(x - offset, meanP, width, color=COL_P, edgecolor="black", linewidth=0.5, label="Face vs. Scene (Encoding)")
+    ax.bar(x + offset, meanWM, width, color=COL_WM, edgecolor="black", linewidth=0.5, label="Face vs. Scene (Maintenance)")
 
     jitter = 0.03
     for i in range(n_roi):
@@ -177,9 +178,10 @@ def main(in_dir=IN_DIR, ax=None, out_name="figure_test-retest.png"):
                 )
 
     ax.axhline(0, ls="--", lw=1, color="black", alpha=0.7)
+    ax.grid(True, linestyle="--", alpha=0.5)   # as Figure 3
 
     ax.set_xticks(x)
-    ax.set_xticklabels(ROI_NAMES, rotation=90)
+    ax.set_xticklabels(ROI_NAMES, rotation=45, ha="right")   # as Figure 3
     ax.set_xlim(-0.7, n_roi - 0.3)
     ax.set_ylabel("Mean correlation across permutations", fontsize=15)
 
@@ -189,24 +191,24 @@ def main(in_dir=IN_DIR, ax=None, out_name="figure_test-retest.png"):
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, pos: f"{v:.2f}".rstrip("0").rstrip(".")))
 
     yP = 1.02
-    yWM = 1.06
+    yWM = 1.09   # 22 pt stars: about the same spacing as Figure 3 (~17 pt)
     for i in range(n_roi):
         sp = star_from_q(qP[i])
         if sp:
             ax.text(
                 x[i], yP, sp, transform=ax.get_xaxis_transform(),
-                ha="center", va="bottom", fontsize=18, color="#7a3a00"
+                ha="center", va="bottom", fontsize=22, color=COL_P   # star size as in Figure 3
             )
         swm = star_from_q(qWM[i])
         if swm:
             ax.text(
                 x[i], yWM, swm, transform=ax.get_xaxis_transform(),
-                ha="center", va="bottom", fontsize=18, color="#1f3a5f"
+                ha="center", va="bottom", fontsize=22, color=COL_WM
             )
 
     legend_elems = [
-        Patch(facecolor="#F58518", alpha=0.8, label="Face vs. Scene (Encoding)"),
-        Patch(facecolor="#4C78A8", alpha=0.8, label="Face vs. Scene (Maintenance)"),
+        Patch(facecolor=COL_P, edgecolor="black", linewidth=0.5, label="Face vs. Scene (Encoding)"),
+        Patch(facecolor=COL_WM, edgecolor="black", linewidth=0.5, label="Face vs. Scene (Maintenance)"),
     ]
     if not own_fig:   # panel of pair_figure: legend and saving are done there
         return legend_elems
@@ -226,9 +228,9 @@ def pair_figure(out_name="figure_test-retest_single_vs_runwise.png"):
     for ax, letter, in_dir, title in zip(axes, "AB", (Path("test_retest_data"), Path("test_retest_data_single")),
                                          ("Run-wise beta", "GLMsingle beta")):
         handles = main(in_dir, ax=ax)
-        # panel title above the significance stars; 26 pt letter: same size relative to the figure width
+        # panel title inside, lower left (the stars fill the space above); 26 pt letter: same size relative to the figure width
         # as the "A" of Figure 2 (24 pt on a narrower figure)
-        ax.set_title(title, fontsize=18, loc="left", pad=48)
+        ax.text(0.01, 0.03, title, transform=ax.transAxes, ha="left", va="bottom", fontsize=18)   # inside, lower left
         ax.annotate(letter, xy=(0, 1), xycoords="axes fraction", xytext=(-72, 48), textcoords="offset points",
                     fontsize=26, ha="left", va="baseline")
         ax.set_ylabel("Mean correlation\nacross permutations", fontsize=15)

@@ -587,12 +587,8 @@ if has_null2:
             box = dict(frameon=True, facecolor="white", edgecolor="none", framealpha=0.9, fontsize=12)
             if not centered:      # bars fill the panel from the bottom: legend outside on the right
                 ax.legend(loc="upper left", bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=12)
-            elif ax is axes[0]:   # top panel: two rows in the empty space below 0 on the left
-                # (upper left for the scene subcategories: their maintenance markers fall below 0 on the left)
-                if not SUBCAT:   # one row at the top left (top raised to 0.55-0.6 for it)
-                    ax.legend(loc="upper left", ncol=2, **box)
-                else:
-                    ax.legend(loc="upper left" if (SUBCAT or runwise == 2) else "lower left", **box)
+            elif ax is axes[0]:   # top panel: one row at the top left (top raised for it)
+                ax.legend(loc="upper left", ncol=2, **box)
             else:                 # bottom panel: one row at the top left (the lower left holds CCGP markers)
                 ax.legend(loc="upper left", ncol=2, **box)
         axes[1].set_xticks(x)
@@ -610,12 +606,13 @@ if has_null2:
 #   Face vs Scene (P / WM): ordinary null of each; CCGP: CCGP2 null; XOR: XOR2 null.
 # =========================
 if has_null2:
-    # top: room for the one-row legend at the top left (10-sample 0.55, run-wise and WM late 0.6;
-    # scene subcategories 0.5, legend in two rows); bottom: WM late reaches 0.33, 0.45 keeps it clear of the legend
-    plot_two_row(True, (-0.15, 0.5) if SUBCAT else (-0.15, 0.55) if runwise == 0 else (-0.15, 0.6),
+    # top: room for the one-row legend at the top left (10-sample 0.55, run-wise and WM late 0.6,
+    # scene subcategories 0.4); bottom: WM late reaches 0.33, 0.45 keeps it clear of the legend;
+    # scene subcategories 0.2
+    plot_two_row(True, (-0.15, 0.4) if SUBCAT else (-0.15, 0.55) if runwise == 0 else (-0.15, 0.6),
                  "Accuracy − null", 0.040,
                  outdir / f"figure_decoding_main_no_ratio_mean_centered{SFX}.png",
-                 ylim_bottom=(-0.15, 0.45) if runwise == 2 else (-0.15, 0.3))
+                 ylim_bottom=(-0.15, 0.45) if runwise == 2 else (-0.15, 0.2) if SUBCAT else (-0.15, 0.3))
 
 # =========================
 # Figure 2/3: Task summary & Feature(P/WM) summary
